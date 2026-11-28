@@ -581,6 +581,7 @@ export GH_MONITOR_BROKER_TOPIC=github/+/+/+       # default; narrow to your org/
 export GH_MONITOR_BROKER_REGION=us-east-1         # default
 export GH_MONITOR_BROKER_IDLE_CAP=1800            # seconds; default 1800 (30m)
 export GH_MONITOR_BROKER_COVERAGE_TTL=21600       # seconds; default 21600 (6h) — see broker coverage below
+export GH_MONITOR_BROKER_TOKEN=...                 # only for an endpoint at /hosts, below
 
 gh monitor daemon
 ```
@@ -600,6 +601,8 @@ The connection is authenticated the same way the AWS CLI is (`AWS_PROFILE`, an a
   "pr_number": 42
 }
 ```
+
+**The path decides the protocol.** An endpoint whose path is `/hosts` speaks JSON frames instead of MQTT: one text frame per delivery, a host token from `GH_MONITOR_BROKER_TOKEN` sent as a bearer header on the handshake, and a `{"type":"ping"}` heartbeat the far end answers without waking. Every other path, `/mqtt` included, keeps speaking MQTT, so one host can move to an HTTP-based fan-out while the rest stay pointed at mosquitto. The frame wire is documented once, by the receiver, in `docs/HUB.md` of the `private-webhooks` repository; both ends are required to read it, because two implementations inventing a frame is how a transport fails. A host that sends no token to a `/hosts` endpoint is refused before a socket is opened, with a message naming the variable, rather than being dialled and answered `401` — which would read exactly like a revoked token.
 
 **Health is loud, on purpose.** For a repository the broker is actually delivering events for (see [broker coverage](#broker-coverage-is-per-repository) — connection health alone is never enough), a quiet PR's idle-poll ceiling stretches from the default 300s up to `GH_MONITOR_BROKER_IDLE_CAP`; polling becomes a rare safety net because a real change now arrives as an immediate wake. The moment the connection drops, every subscriber gets a `degraded`-type notification and the ceiling reverts to the default within one poll cycle — normal interval polling, not silence. A subscriber that only ever reads "no event arrived" as "nothing changed" would be trading tonight's failure mode for a new transport instead of fixing it, so this transport is built to make that impossible: by default it always keeps polling underneath, just less often for the repositories the broker is demonstrably carrying. With `pollWhenBrokerHealthy: false` in preferences (see [Poll cadence](#poll-cadence)), that default becomes stricter still: covered repositories get no timer polling at all, and it returns the instant the transport degrades or their coverage lapses. Uncovered repositories keep the ordinary cadence under either setting.
 
