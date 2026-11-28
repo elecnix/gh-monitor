@@ -715,7 +715,14 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 		}
 	}()
 
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (endpoint %s, topic %s)\n", cfg.Endpoint, cfg.Topic)
+	if cfg.Frames() {
+		// The frames path subscribes to nothing: the Hub fans out to authenticated
+		// sockets, so naming a topic filter here would describe a subscription that
+		// does not exist.
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (JSON frames at %s)\n", cfg.Endpoint)
+	} else {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (endpoint %s, topic %s)\n", cfg.Endpoint, cfg.Topic)
+	}
 	if tlog != nil {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport log at %s\n", tlog.Path())
 	}
