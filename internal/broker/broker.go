@@ -524,16 +524,6 @@ func connectBroker(ctx context.Context, cfg Config, onConnect func(), onEvent fu
 	return connectMQTTSession(ctx, brokerURL, cfg.Topic, onConnect, onEvent)
 }
 
-// connectMQTT resolves the WebSocket URL and speaks MQTT to it. Kept as the
-// entry point the MQTT tests and any caller outside this package name.
-func connectMQTT(ctx context.Context, cfg Config, onConnect func(), onEvent func(Event)) error {
-	brokerURL, err := connectionURL(ctx, cfg)
-	if err != nil {
-		return fmt.Errorf("resolve websocket URL: %w", err)
-	}
-	return connectMQTTSession(ctx, brokerURL, cfg.Topic, onConnect, onEvent)
-}
-
 // connectMQTTSession connects to an already-resolved WebSocket URL, subscribes
 // to topic, and blocks until the session ends.
 func connectMQTTSession(ctx context.Context, brokerURL, topic string, onConnect func(), onEvent func(Event)) error {
