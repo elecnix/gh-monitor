@@ -206,3 +206,28 @@ func TestGreenVerdict_RenderAnEventWithoutEvidence(t *testing.T) {
 		assert.Contains(t, n.Message, "unverified")
 	})
 }
+
+// The green verdict's evidence is the sentence a person reads and the
+// passed_checks a client stores, so its order must be the payload's order and
+// not a map's. The names here sort the other way round on purpose: a refactor
+// that sorts them would satisfy the older test above ("build" before "lint"
+// either way) and change what every green message says.
+func TestGreenVerdict_EvidenceKeepsTheOrderThePayloadNamedTheChecks(t *testing.T) {
+	polls := consumePolls(t,
+		mkChecksPR("2b0aa6e1c0ffee", running("zeta"), running("alpha")),
+		mkChecksPR("2b0aa6e1c0ffee", passed("zeta"), passed("alpha")),
+	)
+	g := greenIn(polls[0])
+	require.NotNil(t, g)
+	assert.Equal(t, []string{"zeta", "alpha"}, g.Event.PassedChecks)
+	// Repeated readings of the same commit must say the same thing: map iteration
+	// order is randomised per run, so a bare map here fails about half the time.
+	for i := 0; i < 32; i++ {
+		again := greenIn(consumePolls(t,
+			mkChecksPR("2b0aa6e1c0ffee", running("zeta"), running("alpha")),
+			mkChecksPR("2b0aa6e1c0ffee", passed("zeta"), passed("alpha")),
+		)[0])
+		require.NotNil(t, again)
+		assert.Equal(t, []string{"zeta", "alpha"}, again.Event.PassedChecks)
+	}
+}
