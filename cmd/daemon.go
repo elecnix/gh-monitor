@@ -125,7 +125,9 @@ and each affected watch gets a notice saying so.
 
 Set $GH_MONITOR_BROKER_ENDPOINT to also subscribe to a GitHub-webhook fan-out
 broker: matching events wake the affected PR's fetch immediately instead of
-waiting for the next tick, so a quiet PR polls far less often. It is purely
+waiting for the next tick, so a quiet PR polls far less often. An endpoint whose
+path is /hosts speaks JSON frames with a bearer token from
+$GH_MONITOR_BROKER_TOKEN; every other path speaks MQTT. It is purely
 additive — a lost broker connection reports itself loudly and falls back to
 normal interval polling within one cycle, never silence. See the README's
 "Broker transport" section.`,
@@ -671,7 +673,14 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 		h.SetBrokerHealth(state == broker.StateHealthy, detail)
 		switch state {
 		case broker.StateHealthy:
-			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport connected (topic %s)\n", cfg.Topic)
+			// Say which wire is answering, and by the name that wire uses for
+			// its destination: the frames path has no topic to subscribe to, and
+			// naming one would be a log line about a session that does not exist.
+			if cfg.Frames() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport connected (JSON frames at %s)\n", cfg.Endpoint)
+			} else {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport connected (topic %s)\n", cfg.Topic)
+			}
 		case broker.StateDegraded:
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport degraded (%s) — falling back to interval polling\n", detail)
 		}
@@ -706,7 +715,14 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 		}
 	}()
 
-	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (endpoint %s, topic %s)\n", cfg.Endpoint, cfg.Topic)
+	if cfg.Frames() {
+		// The frames path subscribes to nothing: the Hub fans out to authenticated
+		// sockets, so naming a topic filter here would describe a subscription that
+		// does not exist.
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (JSON frames at %s)\n", cfg.Endpoint)
+	} else {
+		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport enabled (endpoint %s, topic %s)\n", cfg.Endpoint, cfg.Topic)
+	}
 	if tlog != nil {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "gh-monitor daemon: broker transport log at %s\n", tlog.Path())
 	}

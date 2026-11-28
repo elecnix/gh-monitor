@@ -20,7 +20,6 @@ package broker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -54,6 +53,14 @@ type Config struct {
 	// broader than any one watched PR is fine — events for repositories or
 	// PRs nobody is watching are simply not woken (see Watcher.OnWake).
 	Topic string
+
+	// Token authenticates this host to a JSON-frame endpoint, sent as
+	// `Authorization: Bearer <token>` on the WebSocket handshake. It is read
+	// from GH_MONITOR_BROKER_TOKEN and is unused by every MQTT endpoint: a
+	// broker that authenticates with SigV4 or with nothing has no handshake
+	// header to put it in, and an endpoint at /hosts refuses one that is
+	// absent. See docs/HUB.md in the receiver's repository for the wire.
+	Token string
 }
 
 // envEndpoint, envRegion, and envTopic name the environment variables
@@ -65,6 +72,7 @@ const (
 	envRegion   = "GH_MONITOR_BROKER_REGION"
 	envTopic    = "GH_MONITOR_BROKER_TOPIC"
 	envIdleCap  = "GH_MONITOR_BROKER_IDLE_CAP"
+	envToken    = "GH_MONITOR_BROKER_TOKEN"
 
 	defaultRegion = "us-east-1"
 	defaultTopic  = "github/+/+/+"
@@ -89,7 +97,7 @@ func ConfigFromEnv() (Config, bool) {
 	if topic == "" {
 		topic = defaultTopic
 	}
-	return Config{Endpoint: endpoint, Region: region, Topic: topic}, true
+	return Config{Endpoint: endpoint, Region: region, Topic: topic, Token: strings.TrimSpace(os.Getenv(envToken))}, true
 }
 
 // IdleCapFromEnv reads the daemon's broker-healthy idle-poll ceiling from
@@ -228,9 +236,10 @@ type Watcher struct {
 	stopOutage func()
 }
 
-// NewWatcher creates a Watcher wired to the real MQTT/SigV4 connection.
+// NewWatcher creates a Watcher wired to the real connections: MQTT over
+// WebSocket, or the Hub's JSON frames when the endpoint names them.
 func NewWatcher(cfg Config) *Watcher {
-	return &Watcher{cfg: cfg, connect: connectMQTT}
+	return &Watcher{cfg: cfg, connect: connectBroker}
 }
 
 const (
@@ -499,14 +508,25 @@ func connectionURL(ctx context.Context, cfg Config) (string, error) {
 	return u.String(), nil
 }
 
-// connectMQTT is the production connectFunc: it resolves the WebSocket URL,
-// connects, subscribes to cfg.Topic, and blocks until the session ends.
-func connectMQTT(ctx context.Context, cfg Config, onConnect func(), onEvent func(Event)) error {
+// connectBroker is the production connectFunc. It resolves the endpoint once
+// and hands the session to the protocol its path names: /hosts is the Hub's
+// JSON frames, and every other path is MQTT, which is what a daemon pointed at
+// mosquitto has always spoken. Resolving before the switch matters, because a
+// bare host name is IoT Core and its presigned URL carries the /mqtt path.
+func connectBroker(ctx context.Context, cfg Config, onConnect func(), onEvent func(Event)) error {
 	brokerURL, err := connectionURL(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("resolve websocket URL: %w", err)
 	}
+	if usesFrames(brokerURL) {
+		return connectFrames(ctx, brokerURL, cfg.Token, onConnect, onEvent)
+	}
+	return connectMQTTSession(ctx, brokerURL, cfg.Topic, onConnect, onEvent)
+}
 
+// connectMQTTSession connects to an already-resolved WebSocket URL, subscribes
+// to topic, and blocks until the session ends.
+func connectMQTTSession(ctx context.Context, brokerURL, topic string, onConnect func(), onEvent func(Event)) error {
 	done := make(chan struct{}, 1)
 	var (
 		mu         sync.Mutex
@@ -531,10 +551,10 @@ func connectMQTT(ctx context.Context, cfg Config, onConnect func(), onEvent func
 		SetAutoReconnect(false).
 		SetOnConnectHandler(func(cl mqtt.Client) {
 			go func() {
-				t := cl.Subscribe(cfg.Topic, 1, func(_ mqtt.Client, msg mqtt.Message) {
-					var evt Event
-					if err := json.Unmarshal(msg.Payload(), &evt); err != nil {
-						log.Printf("[degraded] broker: could not parse event on %s: %v (payload ignored)", msg.Topic(), err)
+				t := cl.Subscribe(topic, 1, func(_ mqtt.Client, msg mqtt.Message) {
+					evt, ok := decodeEvent(msg.Payload())
+					if !ok {
+						log.Printf("[degraded] broker: could not parse event on %s: %v (payload ignored)", msg.Topic(), "it is not the event envelope")
 						return
 					}
 					onEvent(evt)
@@ -565,10 +585,10 @@ func connectMQTT(ctx context.Context, cfg Config, onConnect func(), onEvent func
 	client.Disconnect(250)
 
 	mu.Lock()
-	err = sessionErr
+	sessionEnd := sessionErr
 	mu.Unlock()
-	if err != nil {
-		return err
+	if sessionEnd != nil {
+		return sessionEnd
 	}
 	return ctx.Err()
 }

@@ -390,7 +390,13 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 			out = append(out, name)
 		}
 	}
+	// byName groups a check's runs by name, and order remembers the names in the
+	// order the payload first named them. Iterating the map directly would make
+	// the result — and therefore the sentence a green verdict renders, and the
+	// passed_checks a client reads — differ from one read of the same commit to
+	// the next, which is a coin flip in a message, not a preference.
 	byName := map[string][]CheckRun{}
+	var order []string
 	for _, c := range v.Commits {
 		for j := range c.Suites.Nodes {
 			suite := &c.Suites.Nodes[j]
@@ -411,6 +417,9 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 					name = suiteName(suite)
 				}
 				if name != "" {
+					if _, seen := byName[name]; !seen {
+						order = append(order, name)
+					}
 					byName[name] = append(byName[name], run)
 				}
 			}
@@ -423,7 +432,8 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 			}
 		}
 	}
-	for name, runs := range byName {
+	for _, name := range order {
+		runs := byName[name]
 		if ver, ok := runVerdict(runs); ok {
 			if p.verdict(ver.Conclusion) {
 				add(name)
