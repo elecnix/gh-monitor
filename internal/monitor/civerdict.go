@@ -189,6 +189,53 @@ func isFailureConclusion(c string) bool { return failureConclusions[c] }
 func isSuccessConclusion(c string) bool { return successConclusions[c] }
 func isPendingStatus(s string) bool     { return pendingStatuses[s] }
 
+// runInFlight reports whether a run can still produce a verdict: its status is
+// a CheckStatusState other than COMPLETED. Any such value is still in flight
+// (AGENTS.md), and a run carrying no status at all is not a state the API
+// reports, so it is left to the verdict step to read.
+func runInFlight(r *CheckRun) bool {
+	return r.Status != "" && r.Status != "COMPLETED"
+}
+
+// runIsUnsettled reports whether a run of a name is the newest record for that
+// name and has not produced a verdict yet, which makes the NAME pending.
+//
+// A live run that started before every completed run of the same name cannot
+// be the newest, so a runner still holding it has an abandoned attempt, and
+// the settled attempt is the check's state. Without that comparison a stale
+// attempt would hold a check out of green for as long as it existed. A live
+// run whose start time is missing or unparseable cannot prove it is older, so
+// it keeps its claim — a false green is the failure this rule exists to stop.
+func runIsUnsettled(r *CheckRun, runs []CheckRun) bool {
+	if !runInFlight(r) {
+		return false
+	}
+	started, err := time.Parse(time.RFC3339, r.StartedAt)
+	if err != nil {
+		return true
+	}
+	older := false
+	for i := range runs {
+		other := &runs[i]
+		if other.Status != "COMPLETED" {
+			continue
+		}
+		completed, err := time.Parse(time.RFC3339, other.CompletedAt)
+		if err != nil {
+			continue
+		}
+		if !started.Before(completed) {
+			// This live run started at or after a completed attempt, so it can be
+			// the newest and the name has not settled.
+			return true
+		}
+		older = true
+	}
+	// A live run that started before every completed attempt is abandoned; one
+	// with no completed attempt to compare against keeps its claim.
+	return !older
+}
+
 // runVerdict selects the newest VERDICT among a name's runs. A non-verdict
 // (skipped/cancelled/stale) never overrides a verdict, whichever is newer; AMONG
 // VERDICTS the latest wins, so a re-review that found a defect is the real verdict,
@@ -372,6 +419,19 @@ func predicatesFor(side string) verdictPredicates {
 	panic("unknown verdict side: " + side)
 }
 
+// checkNameRuns is one check name's runs across the payload, plus the fact a
+// name's verdict needs beyond the runs themselves.
+type checkNameRuns struct {
+	// Runs is every run of the name, in payload order, across every suite. A
+	// rerun gets a suite of its own, so the superseded attempt and its
+	// replacement sit under different suites on the same head commit.
+	Runs []CheckRun
+	// SuiteOpen is true when a run of the name sits in a suite that has not
+	// concluded. Such a suite can still post another run of the name, which is
+	// the replacement a superseded attempt is waiting for.
+	SuiteOpen bool
+}
+
 // classifiedChecks collects the names that one side of the failing/successful
 // mirror claims: a suite's own conclusion when the suite carries no runs and
 // is not the container app, an old-style status context in a matching state,
@@ -390,51 +450,44 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 			out = append(out, name)
 		}
 	}
-	// byName groups a check's runs by name, and order remembers the names in the
-	// order the payload first named them. Iterating the map directly would make
-	// the result — and therefore the sentence a green verdict renders, and the
-	// passed_checks a client reads — differ from one read of the same commit to
-	// the next, which is a coin flip in a message, not a preference.
-	byName := map[string][]CheckRun{}
-	var order []string
-	for _, c := range v.Commits {
-		for j := range c.Suites.Nodes {
-			suite := &c.Suites.Nodes[j]
-			// A suite's own conclusion is a result ONLY when the suite carries no
-			// runs — a lone non-container check (e.g. the "CI" app) that concluded
-			// CANCELLED and produced nothing. Where runs exist, classification
-			// defers to them per name; where the app is the container, an empty
-			// suite is not a check at all (see suiteCarriesRuns).
-			if p.suiteConclusion(suite.Conclusion) && !suiteCarriesRuns(suite) && !isContainerApp(suite) {
-				add(suiteName(suite))
-			}
-			if p.neverStarted && suiteNeverStarted(suite) {
-				add(neverStartedLabel(suite))
-			}
-			for _, run := range suite.CheckRuns.Nodes {
-				name := run.Name
-				if name == "" {
-					name = suiteName(suite)
-				}
-				if name != "" {
-					if _, seen := byName[name]; !seen {
-						order = append(order, name)
-					}
-					byName[name] = append(byName[name], run)
-				}
-			}
+	// The suite rules run before the name rules, so the order a verdict renders
+	// names its checks in stays stable from one read to the next.
+	walkSuites(v, func(suite *CheckSuite) {
+		// A suite's own conclusion is a result ONLY when the suite carries no
+		// runs — a lone non-container check (e.g. the "CI" app) that concluded
+		// CANCELLED and produced nothing. Where runs exist, classification
+		// defers to them per name; where the app is the container, an empty
+		// suite is not a check at all (see suiteCarriesRuns).
+		if p.suiteConclusion(suite.Conclusion) && !suiteCarriesRuns(suite) && !isContainerApp(suite) {
+			add(suiteName(suite))
 		}
-		if c.Status != nil {
-			for _, ctx := range c.Status.Contexts {
-				if p.commitState(ctx.State) {
-					add(ctx.Context)
-				}
+		if p.neverStarted && suiteNeverStarted(suite) {
+			add(neverStartedLabel(suite))
+		}
+	})
+	for _, c := range v.Commits {
+		if c.Status == nil {
+			continue
+		}
+		for _, ctx := range c.Status.Contexts {
+			if p.commitState(ctx.State) {
+				add(ctx.Context)
 			}
 		}
 	}
+	byName, order := checkRunsByName(v)
 	for _, name := range order {
-		runs := byName[name]
-		if ver, ok := runVerdict(runs); ok {
+		e := byName[name]
+		// A name whose newest attempt has not settled is PENDING, whichever side
+		// is asking: the newest attempt is the one that decides, and it has not
+		// reached a verdict (issues #209, #243, #244). It belongs to
+		// pendingChecks and must not be claimed here — neither as green on the
+		// strength of a superseded attempt, nor as red for a cancellation a
+		// replacement took over.
+		if namePending(e) {
+			continue
+		}
+		if ver, ok := runVerdict(e.Runs); ok {
 			if p.verdict(ver.Conclusion) {
 				add(name)
 			}
@@ -442,7 +495,7 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 		}
 		// No verdict at all: fall back to any failure-shaped conclusion (a cancelled
 		// suite that ran and was the only record still reads red, never green).
-		for _, r := range runs {
+		for _, r := range e.Runs {
 			if p.fallback(r.Conclusion) {
 				add(name)
 				break
@@ -450,6 +503,83 @@ func classifiedChecks(v HeadCommitView, p verdictPredicates) []string {
 		}
 	}
 	return out
+}
+
+// walkSuites invokes fn once per check suite in the payload, in payload order.
+func walkSuites(v HeadCommitView, fn func(suite *CheckSuite)) {
+	for _, c := range v.Commits {
+		for j := range c.Suites.Nodes {
+			fn(&c.Suites.Nodes[j])
+		}
+	}
+}
+
+// checkRunsByName groups every check run in the view by its check NAME, in the
+// order the payload first named them. Iterating the grouping map directly
+// would make a result — and therefore the sentence a green verdict renders,
+// and the passed_checks a client reads — differ from one read of the same
+// commit to the next, which is a coin flip in a message, not a preference.
+func checkRunsByName(v HeadCommitView) (map[string]*checkNameRuns, []string) {
+	byName := map[string]*checkNameRuns{}
+	var order []string
+	walkSuites(v, func(suite *CheckSuite) {
+		open := isPendingStatus(suite.Status)
+		for i := range suite.CheckRuns.Nodes {
+			run := &suite.CheckRuns.Nodes[i]
+			name := checkRunName(suite, run)
+			if name == "" {
+				continue
+			}
+			e := byName[name]
+			if e == nil {
+				e = &checkNameRuns{}
+				byName[name] = e
+				order = append(order, name)
+			}
+			e.Runs = append(e.Runs, *run)
+			if open {
+				e.SuiteOpen = true
+			}
+		}
+	})
+	return byName, order
+}
+
+// checkRunName is the name a check run is classified under: its own name, or
+// the suite's name for the rare run that carries none.
+func checkRunName(suite *CheckSuite, run *CheckRun) string {
+	if run.Name != "" {
+		return run.Name
+	}
+	return suiteName(suite)
+}
+
+// namePending reports whether a check name's newest attempt can still produce a
+// verdict, which makes the name pending rather than failing or passing.
+//
+// A run that has not finished can still produce a verdict. And when no attempt
+// ever produced one, a suite that has not concluded can still post another run
+// of the name, which is the replacement a superseded attempt waits for. That
+// second reading is measured, not hypothetical: on a head read on 2026-11-28 a
+// job concluded CANCELLED at 22:42:28 while its suite stayed in progress, the
+// replacement run started 28 seconds later, and a watch that read in between
+// reported the cancellation as the check's verdict.
+func namePending(e *checkNameRuns) bool {
+	if _, ok := runVerdict(e.Runs); !ok && e.SuiteOpen {
+		return true
+	}
+	return namesUnsettled(e.Runs)
+}
+
+// namesUnsettled reports whether a name carries a run that can still produce a
+// verdict, which makes the name pending rather than failing or passing.
+func namesUnsettled(runs []CheckRun) bool {
+	for i := range runs {
+		if runIsUnsettled(&runs[i], runs) {
+			return true
+		}
+	}
+	return false
 }
 
 // failingChecks collects names of failing check suites/runs plus old-style
@@ -469,7 +599,9 @@ func successfulChecks(v HeadCommitView) []string {
 }
 
 // pendingChecks collects names of pending check suites plus old-style status
-// contexts in PENDING/EXPECTED states.
+// contexts in PENDING/EXPECTED states. It also reports a check whose newest
+// attempt is still in flight under a suite that reads COMPLETED, which the
+// suite's own status misses (issues #209, #243).
 func pendingChecks(v HeadCommitView) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -479,24 +611,43 @@ func pendingChecks(v HeadCommitView) []string {
 			out = append(out, name)
 		}
 	}
-	for _, c := range v.Commits {
-		for j := range c.Suites.Nodes {
-			suite := &c.Suites.Nodes[j]
-			// A suite with no runs carries no verdict, whichever app owns it.
-			// GitHub creates one suite per installed App on every push, and an
-			// App that never posts a run leaves its suite queued forever, so
-			// counting it would hold the pull request out of green for good.
-			// Where the suite DOES carry runs, the app name is reported — the
-			// run is genuinely in flight and the suite clears when it concludes.
-			if isPendingStatus(suite.Status) && suiteHasRuns(suite) {
-				add(suiteName(suite))
-			}
+	// covered names the checks whose own suite already reports the pending
+	// state, so the name pass does not repeat what the suite pass said.
+	covered := map[string]bool{}
+	walkSuites(v, func(suite *CheckSuite) {
+		// A suite with no runs carries no verdict, whichever app owns it.
+		// GitHub creates one suite per installed App on every push, and an
+		// App that never posts a run leaves its suite queued forever, so
+		// counting it would hold the pull request out of green for good.
+		// Where the suite DOES carry runs, the app name is reported — the
+		// run is genuinely in flight and the suite clears when it concludes.
+		if !isPendingStatus(suite.Status) || !suiteHasRuns(suite) {
+			return
 		}
-		if c.Status != nil {
-			for _, ctx := range c.Status.Contexts {
-				if pendingCommitStates[ctx.State] {
-					add(ctx.Context)
-				}
+		add(suiteName(suite))
+		for i := range suite.CheckRuns.Nodes {
+			covered[checkRunName(suite, &suite.CheckRuns.Nodes[i])] = true
+		}
+	})
+	byName, order := checkRunsByName(v)
+	for _, name := range order {
+		if covered[name] {
+			continue
+		}
+		// A name whose newest attempt has not settled is in flight (#209, #243):
+		// a rerun starts under a suite whose own status still reads COMPLETED,
+		// so the suite pass above cannot see it.
+		if namePending(byName[name]) {
+			add(name)
+		}
+	}
+	for _, c := range v.Commits {
+		if c.Status == nil {
+			continue
+		}
+		for _, ctx := range c.Status.Contexts {
+			if pendingCommitStates[ctx.State] {
+				add(ctx.Context)
 			}
 		}
 	}
