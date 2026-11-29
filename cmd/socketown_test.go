@@ -14,31 +14,40 @@ import (
 )
 
 // TestParseProcNetUnix pins the kernel-table reading against a real
-// /proc/net/unix shape. The fixture lists the larger inode first on purpose:
-// an order the code might accidentally reproduce says nothing.
+// /proc/net/unix shape. The listening fixture lists the larger inode first on
+// purpose: an order the code might accidentally reproduce says nothing. The
+// path is the rest of the line, so a path with spaces has to match whole.
 func TestParseProcNetUnix(t *testing.T) {
-	const table = `Num       RefCount Protocol Flags    Type St Inode Path
+	for name, tc := range map[string]struct {
+		table string
+		path  string
+		want  []uint64
+	}{
+		"listening sockets at one path": {
+			table: `Num       RefCount Protocol Flags    Type St Inode Path
 0000000000000000: 00000002 00000000 00010000 0001 01 2411902 /run/user/1000/gh-monitor.sock
 0000000000000000: 00000002 00000000 00010000 0001 01 1418292 /run/user/1000/gh-monitor.sock
 0000000000000000: 00000003 00000000 00010000 0001 01 999 /run/user/1000/subdaemon-pr.sock
 0000000000000000: 00000003 00000000 00000000 0001 01 500 /run/user/1000/gh-monitor.sock
 0000000000000000: 00000003 00000000 00010000 0001 01 501
-`
-	inodes, err := parseProcNetUnix(strings.NewReader(table), "/run/user/1000/gh-monitor.sock")
-	require.NoError(t, err)
-	assert.Equal(t, []uint64{1418292, 2411902}, inodes,
-		"only the listening sockets at this path count, inode ascending")
-}
-
-// TestParseProcNetUnix_KeepsAPathWithSpaces: the path is the rest of the line,
-// so comparing only the eighth field would match a prefix of it.
-func TestParseProcNetUnix_KeepsAPathWithSpaces(t *testing.T) {
-	const table = `Num       RefCount Protocol Flags    Type St Inode Path
+`,
+			path: "/run/user/1000/gh-monitor.sock",
+			want: []uint64{1418292, 2411902},
+		},
+		"a path with spaces": {
+			table: `Num       RefCount Protocol Flags    Type St Inode Path
 0000000000000000: 00000002 00000000 00010000 0001 01 77 /run/user/1000/my sockets/daemon.sock
-`
-	inodes, err := parseProcNetUnix(strings.NewReader(table), "/run/user/1000/my sockets/daemon.sock")
-	require.NoError(t, err)
-	assert.Equal(t, []uint64{77}, inodes)
+`,
+			path: "/run/user/1000/my sockets/daemon.sock",
+			want: []uint64{77},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inodes, err := parseProcNetUnix(strings.NewReader(tc.table), tc.path)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, inodes, "only listening sockets at this path, inode ascending")
+		})
+	}
 }
 
 // TestParseSocketLink covers the descriptor target /proc prints.
