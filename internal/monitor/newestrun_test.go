@@ -80,17 +80,42 @@ func TestJudgeCI_OlderLiveRunThatCannotBeNewestIsAbandoned(t *testing.T) {
 	// A run that started before every completed attempt for its name cannot be
 	// the newest, so a runner still holds a stale attempt and the settled
 	// attempt is the check's state. Without this the check would read pending
-	// for as long as the stale attempt exists.
+	// for as long as the stale attempt exists. Newest is decided by when each
+	// attempt STARTED: an attempt can end long after a newer one began.
+	stale := greenRun("test", ts(2*time.Minute))
+	stale.StartedAt = ts(time.Minute)
 	v := view([]CheckSuite{
 		checkSuite("CI", "ci-app", "",
 			inProgressRun("test", ts(0)),
-			greenRun("test", ts(time.Minute))),
+			stale),
 	}, nil)
 
 	got := JudgeCI(v, CIVerdictOptions{})
 
 	assert.Empty(t, got.Pending, "an attempt that started first is not the newest")
 	assert.Equal(t, []string{"test"}, got.Successful)
+	assert.False(t, ChecksInFlight(v), "the two readers must agree on an abandoned attempt")
+}
+
+func TestJudgeCI_ReplacementStartedBeforeTheCancellationWasRecorded(t *testing.T) {
+	// `cancel-in-progress` records the superseded attempt's cancellation after
+	// the replacement has already started, so comparing the replacement's start
+	// with the cancellation's completion time makes the replacement look older
+	// than the attempt it replaced. The replacement is still the newest attempt,
+	// and the name is pending, not failing.
+	superseded := cancelledRun("post body", ts(5*time.Minute))
+	superseded.StartedAt = ts(0)
+	v := view([]CheckSuite{
+		checkSuite("CI", "ci-app", "", superseded),
+		checkSuite("CI", "ci-app", "",
+			inProgressRun("post body", ts(4*time.Minute))),
+	}, nil)
+
+	got := JudgeCI(v, CIVerdictOptions{})
+
+	assert.Empty(t, got.Failing, "the replacement decides, and it started last")
+	assert.Equal(t, []string{"post body"}, got.Pending)
+	assert.True(t, ChecksInFlight(v))
 }
 
 func TestJudgeCI_SupersededRunWithNoReplacementYetIsAFailure(t *testing.T) {

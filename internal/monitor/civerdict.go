@@ -203,9 +203,16 @@ func runInFlight(r *CheckRun) bool {
 // A live run that started before every completed run of the same name cannot
 // be the newest, so a runner still holding it has an abandoned attempt, and
 // the settled attempt is the check's state. Without that comparison a stale
-// attempt would hold a check out of green for as long as it existed. A live
-// run whose start time is missing or unparseable cannot prove it is older, so
-// it keeps its claim — a false green is the failure this rule exists to stop.
+// attempt would hold a check out of green for as long as it existed.
+//
+// Newest is decided by when each attempt STARTED, never by when one ended:
+// `cancel-in-progress` records the superseded attempt's cancellation after the
+// replacement has already begun, so a replacement's start is routinely earlier
+// than the cancellation it caused. A run whose start time is missing or
+// unparseable cannot prove it is older, and neither can a live run be proven
+// older by a completed attempt that has no start time, so in both cases the
+// live run keeps its claim. A false green is the failure this rule exists to
+// stop.
 func runIsUnsettled(r *CheckRun, runs []CheckRun) bool {
 	if !runInFlight(r) {
 		return false
@@ -220,11 +227,12 @@ func runIsUnsettled(r *CheckRun, runs []CheckRun) bool {
 		if other.Status != "COMPLETED" {
 			continue
 		}
-		completed, err := time.Parse(time.RFC3339, other.CompletedAt)
+		startedThere, err := time.Parse(time.RFC3339, other.StartedAt)
 		if err != nil {
-			continue
+			// A completed attempt with no start time cannot prove this one older.
+			return true
 		}
-		if !started.Before(completed) {
+		if !started.Before(startedThere) {
 			// This live run started at or after a completed attempt, so it can be
 			// the newest and the name has not settled.
 			return true
@@ -655,28 +663,12 @@ func pendingChecks(v HeadCommitView) []string {
 }
 
 // ChecksInFlight reports whether the view carries a check that has not
-// finished: a check run in any CheckStatusState except COMPLETED, a pending
-// suite that has runs, or an old-style status context in PENDING or EXPECTED.
-//
-// It reads "pending" from the same tables and the same suite rule as
-// pendingChecks, so a caller that only needs the yes-or-no answer cannot hold
-// a different definition from the verdict. The run loop exists because the
-// verdict reports pending work per suite, and a rerun can start a run under a
-// suite whose own status still reads COMPLETED.
+// finished. It IS the pending verdict, read as a yes-or-no answer, so a caller
+// cannot hold a different definition from the one the watch reports: a run
+// that is live but provably older than a settled attempt of its name is an
+// abandoned attempt, and neither reader counts it.
 func ChecksInFlight(v HeadCommitView) bool {
-	if len(pendingChecks(v)) > 0 {
-		return true
-	}
-	for _, c := range v.Commits {
-		for j := range c.Suites.Nodes {
-			for _, run := range c.Suites.Nodes[j].CheckRuns.Nodes {
-				if isPendingStatus(run.Status) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return len(pendingChecks(v)) > 0
 }
 
 // truncatedSuites reports whether the check-suites payload was truncated —
