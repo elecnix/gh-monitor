@@ -141,6 +141,13 @@ type Frame struct {
 	Error string `json:"error,omitempty"`
 	// Done ends the stream cleanly.
 	Done bool `json:"done,omitempty"`
+	// Closing ends a watch stream the server is giving up on purpose while
+	// the watch itself is not finished, and says why: the daemon is handing
+	// its socket to a successor, or it is stopping (issue #246). A resumable
+	// client reconnects, as it does after a break, and can tell its reader
+	// that the server closed the stream rather than lost it. A client that
+	// predates the field ignores it and sees the stream end without a Done.
+	Closing string `json:"closing,omitempty"`
 	// Result carries a mutation's return value, encoded as JSON.
 	Result json.RawMessage `json:"result,omitempty"`
 	// Coverage carries one coverage entry (OpCoverage).

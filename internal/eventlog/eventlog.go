@@ -90,6 +90,11 @@ const (
 	KindHubFetch = "hub-fetch"
 	// KindHubFailover records a watch moving from a sub-daemon to the hub.
 	KindHubFailover = "hub-failover"
+	// KindWatchEnd records a watch stream ending, and why (issue #223). A
+	// client that reconnects reports the loss but cannot say whether the
+	// stream ended at the proxy in front of the daemon or at the daemon
+	// itself; only the daemon's side can.
+	KindWatchEnd = "watch-end"
 )
 
 // FetchRecord is one hub fetch (issue #122): the target that was read, the
@@ -166,6 +171,42 @@ type FailoverRecord struct {
 	Reason string `json:"reason"`
 	// At is when the watch moved.
 	At time.Time `json:"at"`
+}
+
+// WatchEndRecord is one watch stream that ended.
+//
+// The reason separates a client that hung up from a daemon that stopped, and
+// Closing carries the sentence the server gave the client when it closed the
+// stream itself. A record with an empty Closing describes a stream that ended
+// without the server saying anything, which is what a crash looks like.
+type WatchEndRecord struct {
+	// Kind names the record: KindWatchEnd.
+	Kind string `json:"kind"`
+	// Target is what the watch was about.
+	Target backend.Target `json:"target"`
+	// Reason is one of the remote.WatchEnd constants, as a string.
+	Reason string `json:"reason"`
+	// Closing is the reason the server gave the client, empty when it gave
+	// none.
+	Closing string `json:"closing,omitempty"`
+	// ServedMS is how long the stream lived before it ended.
+	ServedMS int64 `json:"served_ms"`
+	// At is when it ended.
+	At time.Time `json:"at"`
+}
+
+// NewWatchEndRecord builds the record of one watch stream that ended. reason
+// is one of remote's WatchEnd constants, closing the sentence the server gave
+// the client when it closed the stream itself.
+func NewWatchEndRecord(target backend.Target, reason, closing string, served time.Duration, at time.Time) WatchEndRecord {
+	return WatchEndRecord{
+		Kind:     KindWatchEnd,
+		Target:   target,
+		Reason:   reason,
+		Closing:  closing,
+		ServedMS: served.Milliseconds(),
+		At:       at,
+	}
 }
 
 // Log appends one event as a single JSON line. The event is marshalled as-is

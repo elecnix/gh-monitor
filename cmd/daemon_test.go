@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -145,14 +146,14 @@ func bindTestServerConfigured(t *testing.T, ctx context.Context, h *hub.Hub, l n
 	// A derived context is what makes a handoff complete: the successor's fd
 	// pass triggers shutdown, which must close every client connection — the
 	// signal watchers use to reconnect to the successor.
-	serveCtx, cancel := context.WithCancel(ctx)
+	serveCtx, cancel := context.WithCancelCause(ctx)
 	var handedOff atomic.Bool
 	srv := &daemonServer{
 		hub:       h,
 		listener:  l,
 		routes:    routes,
 		handedOff: &handedOff,
-		shutdown:  func() { cancel(); _ = l.Close() },
+		shutdown:  func(reason string) { cancel(errors.New(reason)); _ = l.Close() },
 		// The real daemon fills these in; the in-process test server does too,
 		// so OpInfo and the client registry are exercised rather than stubbed.
 		socket:  listenerPath(l),
@@ -165,7 +166,7 @@ func bindTestServerConfigured(t *testing.T, ctx context.Context, h *hub.Hub, l n
 	}
 	var wg sync.WaitGroup
 	t.Cleanup(func() {
-		cancel()
+		cancel(errors.New("test finished"))
 		_ = l.Close()
 		wg.Wait()
 	})
@@ -700,6 +701,7 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 	// The watcher must ride across: a loud break, a reconnect, and then only
 	// the delta — never a replay of the state it was already shown.
 	var sawDegraded, sawReconnect, sawReplay, sawDelta bool
+	var breakNotice backend.Update
 	// Generous, because this is a daemon cycle: a socket handoff, a client
 	// noticing the break, and three reconnect attempts with backoff. Ten seconds
 	// is enough on an idle machine and not on a loaded one — which is where it
@@ -717,6 +719,9 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 				sawReconnect = true
 			case u.Event.Type == backend.EventDegraded:
 				sawDegraded = true
+				if breakNotice.Event.Connection == "" {
+					breakNotice = u
+				}
 			case u.Event.Type == backend.EventFirstPoll:
 				sawReplay = true
 			case u.Event.Type == backend.EventNewGeneralComments:
@@ -733,6 +738,14 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 		}
 	}
 	assert.True(t, sawDegraded, "the break must be loud, never silent")
+	// A handoff is a planned close, and the watcher must be able to say so: a
+	// notice that calls it a broken connection is the undiagnosable case this
+	// test exists for (issue #246).
+	assert.Equal(t, backend.ConnectionLost, breakNotice.Event.Connection)
+	assert.Equal(t, backend.ConnectionClosed, breakNotice.Event.ConnectionCause,
+		"a handoff closes the stream on purpose, so it is not a break")
+	assert.Contains(t, breakNotice.Event.DegradedMessage, handoffStopped,
+		"the notice must carry the daemon's reason for closing the stream")
 	assert.True(t, sawReconnect, "the watcher must announce it reconnected")
 	assert.True(t, sawDelta, "the watcher must receive the change the new daemon fetched")
 	assert.False(t, sawReplay, "the watcher must not see a second first poll")
@@ -936,4 +949,39 @@ func TestSubdaemonChildEnvDropsNotifySocket(t *testing.T) {
 	for _, kv := range env {
 		assert.False(t, strings.HasPrefix(kv, "NOTIFY_SOCKET="), "child inherited %q", kv)
 	}
+}
+
+// TestDaemon_ShutdownClosesAConnectionThatNeverAsked pins the other side of
+// the closing frame (issue #246): a client that connects and sends nothing is
+// blocked in a read Serve cannot interrupt, so the daemon has to close the
+// connection itself when it stops. Without it, shutting down would wait on a
+// connection that will never speak.
+func TestDaemon_ShutdownClosesAConnectionThatNeverAsked(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(errors.New("test finished")) })
+
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return openPR(), nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	srv := bindTestServer(t, ctx, h, shortSocket(t, "ghmon-silent-*.d"))
+
+	// A liveness probe that connected and stopped, or a client that died
+	// between its connect and its request.
+	conn, err := net.Dial("unix", listenerPath(srv.listener))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	// The server greets every connection, then waits for a request that this
+	// one will never send.
+	br := bufio.NewReader(conn)
+	_, err = br.ReadString('\n')
+	require.NoError(t, err, "the server greets a connection before it waits for a request")
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	srv.shutdown("handing the socket to its successor")
+
+	_, rerr := br.ReadString('\n')
+	assert.ErrorIs(t, rerr, io.EOF,
+		"a connection that never sent a request must be closed when the daemon stops")
 }

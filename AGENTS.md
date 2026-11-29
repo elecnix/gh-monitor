@@ -83,8 +83,10 @@ Practical consequences when debugging or extending the daemon:
   sub-daemon delivered ([#122](https://github.com/elecnix/gh-monitor/issues/122)).
   The daemon's event log also records the polling itself: one
   `hub-fetch` record per hub fetch (target, tier, and whether it changed
-  anything) and one `hub-failover` record per watch that fell back from a
-  sub-daemon to the hub. A log of delivered updates alone cannot show how
+  anything), one `hub-failover` record per watch that fell back from a
+  sub-daemon to the hub, and one `watch-end` record per watch stream that
+  ended, with why (client gone, server closing, write failed) and the closing
+  sentence the daemon gave the client. A log of delivered updates alone cannot show how
   often the hub polls, or which watches gave up a sub-daemon's free serving.
 - The daemon's own broker connection is recorded in `transport.jsonl` in the
   user cache directory ([#223](https://github.com/elecnix/gh-monitor/issues/223)):

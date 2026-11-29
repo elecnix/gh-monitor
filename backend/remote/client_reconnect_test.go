@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -165,11 +166,26 @@ func TestWatchEndsWhenBackendIsNotResumable(t *testing.T) {
 	ch, err := p.Watch(ctx, prTarget(), backend.WatchOptions{})
 	require.NoError(t, err)
 
-	got := collectTypes(t, ch)
-	assert.Equal(t, []string{
-		"update-one",
-		"degraded:daemon: stream ended without an end-of-stream frame",
-	}, got, "a non-resumable backend's broken stream ends the watch after degrading")
+	var updates []backend.Update
+	deadline := time.After(5 * time.Second)
+	for open := true; open; {
+		select {
+		case u, ok := <-ch:
+			if !ok {
+				open = false
+				break
+			}
+			updates = append(updates, u)
+		case <-deadline:
+			t.Fatalf("timed out collecting events, got %v", updates)
+		}
+	}
+	require.Len(t, updates, 2, "a non-resumable backend's broken stream ends the watch after degrading")
+	assert.Equal(t, "update-one", string(updates[0].Event.Type))
+	assert.Equal(t, "daemon: stream ended without an end-of-stream frame", updates[1].Event.DegradedMessage)
+	// The notice must not claim a reconnect that cannot come (gh-monitor#246).
+	assert.Equal(t, backend.ConnectionGone, updates[1].Event.Connection,
+		"nothing reconnects after a non-resumable stream ends, so the loss is final")
 }
 
 // TestWatch_RevivesAServerThatIsNotComingBack is the client half of "a watcher
@@ -235,4 +251,145 @@ func TestShouldRevive(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, shouldRevive(tc.attempts), "attempt %d", tc.attempts)
 	}
+}
+
+// closingWatchServer answers the first watch connection with a closing frame
+// that names a reason, the way a daemon that is handing its socket to a
+// successor does, and every later one with one update and a clean end.
+type closingWatchServer struct {
+	ln       net.Listener
+	reason   string
+	accepted int32
+}
+
+func startClosingWatchServer(t *testing.T, reason string) *closingWatchServer {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "ghm-closing-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ln, err := net.Listen("unix", filepath.Join(dir, "d.sock"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	s := &closingWatchServer{ln: ln, reason: reason}
+	go func() {
+		for {
+			conn, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go s.serve(conn)
+		}
+	}()
+	return s
+}
+
+func (s *closingWatchServer) serve(conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+	hello := Hello{
+		Protocol:     Protocol,
+		Name:         "daemon",
+		Capabilities: []backend.Capability{backend.CapSource},
+		Kinds:        []backend.Kind{backend.KindPR},
+		Resumable:    true,
+	}
+	if err := writeJSON(conn, hello); err != nil {
+		return
+	}
+	var req Request
+	if err := json.NewDecoder(bufio.NewReader(conn)).Decode(&req); err != nil {
+		return // a probe
+	}
+	n := atomic.AddInt32(&s.accepted, 1)
+	if n == 1 {
+		// The probe closes before sending a request, so the first connection
+		// that asks for a watch is the watch itself.
+		_ = writeJSON(conn, Frame{Closing: s.reason})
+		return
+	}
+	// The reconnected watch stays open, as a resumed watch does: the test
+	// cancels it at the end.
+	_, _ = io.Copy(io.Discard, conn)
+}
+
+// TestWatch_SaysTheServerClosedTheStreamNotThatItBroke is the client half of
+// the closing frame (issue #246): a daemon hands its socket to a successor by
+// stopping, and the watch says the daemon closed the stream and why, instead
+// of reporting a connection lost without an end-of-stream frame — which reads
+// as a crash to whoever has to diagnose it.
+func TestWatch_SaysTheServerClosedTheStreamNotThatItBroke(t *testing.T) {
+	srv := startClosingWatchServer(t, "handing the socket to its successor")
+	tr, err := ParseEndpoint("unix:" + srv.ln.Addr().String())
+	require.NoError(t, err)
+	p, err := Connect(context.Background(), tr)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch, err := p.Watch(ctx, prTarget(), backend.WatchOptions{ResumeID: "watcher-1"})
+	require.NoError(t, err)
+
+	var lost backend.Update
+	deadline := time.After(5 * time.Second)
+	for lost.Event.Connection != backend.ConnectionLost {
+		select {
+		case u, ok := <-ch:
+			require.True(t, ok, "the watch must not end on a stream the server closed on purpose")
+			if u.Event.Connection == backend.ConnectionLost {
+				lost = u
+			}
+		case <-deadline:
+			t.Fatal("a closed stream must raise the connection-lost notice the reader sees")
+		}
+	}
+
+	assert.Equal(t, backend.ConnectionClosed, lost.Event.ConnectionCause,
+		"the server said why it closed the stream, so the client must not call it broken")
+	assert.Contains(t, lost.Event.DegradedMessage, "handing the socket to its successor",
+		"the notice must carry the server's reason")
+	assert.Contains(t, lost.Event.DegradedMessage, "daemon closed the stream",
+		"the notice must say the server closed it, not that it broke")
+	assert.NotEmpty(t, lost.Event.ConnectionSince, "the notice must say when the stream was lost")
+
+	cancel()
+	for range ch { //nolint:revive // drain until closed
+	}
+}
+
+// TestWatch_ReportsABrokenStreamAsBroken pins the other half: a stream that
+// ends without a word keeps the broken cause, so the two outcomes stay
+// distinguishable.
+func TestWatch_ReportsABrokenStreamAsBroken(t *testing.T) {
+	srv := startRawWatchServer(t, true)
+	tr, err := ParseEndpoint("unix:" + srv.ln.Addr().String())
+	require.NoError(t, err)
+	p, err := Connect(context.Background(), tr)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch, err := p.Watch(ctx, prTarget(), backend.WatchOptions{ResumeID: "watcher-1"})
+	require.NoError(t, err)
+
+	var lost, restored backend.Update
+	deadline := time.After(5 * time.Second)
+	for restored.Event.Connection != backend.ConnectionRestored {
+		select {
+		case u, ok := <-ch:
+			require.True(t, ok)
+			switch u.Event.Connection {
+			case backend.ConnectionLost:
+				lost = u
+			case backend.ConnectionRestored:
+				restored = u
+			}
+		case <-deadline:
+			t.Fatal("the watch must reconnect across a broken stream")
+		}
+	}
+
+	assert.Equal(t, backend.ConnectionBroken, lost.Event.ConnectionCause)
+	assert.Equal(t, backend.ConnectionRestored, restored.Event.Connection,
+		"the reconnect notice must say the stream is back")
+	assert.Equal(t, lost.Event.ConnectionSince, restored.Event.ConnectionSince,
+		"the restored notice must state the same gap the lost notice opened")
 }
