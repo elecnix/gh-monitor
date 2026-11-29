@@ -166,11 +166,26 @@ func TestWatchEndsWhenBackendIsNotResumable(t *testing.T) {
 	ch, err := p.Watch(ctx, prTarget(), backend.WatchOptions{})
 	require.NoError(t, err)
 
-	got := collectTypes(t, ch)
-	assert.Equal(t, []string{
-		"update-one",
-		"degraded:daemon: stream ended without an end-of-stream frame",
-	}, got, "a non-resumable backend's broken stream ends the watch after degrading")
+	var updates []backend.Update
+	deadline := time.After(5 * time.Second)
+	for open := true; open; {
+		select {
+		case u, ok := <-ch:
+			if !ok {
+				open = false
+				break
+			}
+			updates = append(updates, u)
+		case <-deadline:
+			t.Fatalf("timed out collecting events, got %v", updates)
+		}
+	}
+	require.Len(t, updates, 2, "a non-resumable backend's broken stream ends the watch after degrading")
+	assert.Equal(t, "update-one", string(updates[0].Event.Type))
+	assert.Equal(t, "daemon: stream ended without an end-of-stream frame", updates[1].Event.DegradedMessage)
+	// The notice must not claim a reconnect that cannot come (gh-monitor#246).
+	assert.Equal(t, backend.ConnectionGone, updates[1].Event.Connection,
+		"nothing reconnects after a non-resumable stream ends, so the loss is final")
 }
 
 // TestWatch_RevivesAServerThatIsNotComingBack is the client half of "a watcher

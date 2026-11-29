@@ -234,9 +234,10 @@ server → {"closing":"handing the socket to its successor"}
 
 A resumable client reconnects, as it does after a break, and can tell its own
 reader that the server closed the stream on purpose rather than losing it. The
-client's reconnect notices carry `connection`, `connection_cause` (`closed` or
-`broken`) and `connection_since` in their event, so a consumer knows the target
-reading it holds stopped being refreshed, and why ([#246](https://github.com/elecnix/gh-monitor/issues/246)).
+client's reconnect notices carry `connection` (`lost`, `restored`, or `gone`
+when a backend that cannot resume ended the watch), `connection_cause` (`closed`
+or `broken`) and `connection_since` in their event, so a consumer knows the
+target reading it holds stopped being refreshed, and why ([#246](https://github.com/elecnix/gh-monitor/issues/246)).
 
 The hello is where partial registration happens: `capabilities` and `kinds` are
 what the server claims, and `gh monitor` registers exactly that. Omit `kinds` to

@@ -67,7 +67,9 @@ const (
 	WatchEndWriteFailed = "write-failed"
 )
 
-// WatchEnd is one watch stream that ended.
+// WatchEnd is one watch stream that ended. It never crosses a wire: the daemon
+// turns it into an eventlog.WatchEndRecord, which carries the duration in
+// milliseconds because a time.Duration marshals as its nanosecond count.
 //
 // It exists because the client is the only party that sees a dropped stream:
 // the daemon's own log recorded nothing, so whether a stream ended at the
@@ -76,16 +78,16 @@ const (
 // closing reason is what the server told the client.
 type WatchEnd struct {
 	// Target is what the watch was about.
-	Target backend.Target `json:"target"`
+	Target backend.Target
 	// Reason is one of the WatchEnd constants.
-	Reason string `json:"reason"`
+	Reason string
 	// Closing is the reason the server gave the client in its closing frame,
 	// empty when the stream ended without one.
-	Closing string `json:"closing,omitempty"`
+	Closing string
 	// Served is how long the stream lived.
-	Served time.Duration `json:"served_ms"`
+	Served time.Duration
 	// At is when the stream ended.
-	At time.Time `json:"at"`
+	At time.Time
 }
 
 // CoverageSource streams a server's coverage entries: its full set first,

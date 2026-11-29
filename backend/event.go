@@ -56,8 +56,13 @@ const (
 // The values of Event.Connection and Event.ConnectionCause (issue #246).
 const (
 	// ConnectionLost marks the notice raised when a watch's stream ends and
-	// the client starts reconnecting.
+	// the client starts reconnecting, so a ConnectionRestored notice follows.
 	ConnectionLost = "lost"
+	// ConnectionGone marks the notice raised when a watch's stream ends and
+	// the watch ends with it: the backend is not resumable, so nothing will
+	// reconnect and no restored notice follows. The target reading a consumer
+	// holds is final, not stale.
+	ConnectionGone = "gone"
 	// ConnectionRestored marks the notice raised when the stream is back.
 	ConnectionRestored = "restored"
 

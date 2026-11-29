@@ -191,16 +191,21 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 	// notice says what happened to a watcher; this one carries the state that
 	// decides whether the target reading a consumer holds is still current,
 	// and the cause that says whether the server closed the stream on purpose
-	// or the transport broke.
-	lost := func(msg, cause string) {
+	// or the transport broke. ending marks a stream nothing will reconnect, so
+	// the notice does not claim a reconnect that cannot come.
+	lost := func(msg, cause string, ending bool) {
 		since = time.Now().UTC().Format(time.RFC3339)
+		connection := backend.ConnectionLost
+		if ending {
+			connection = backend.ConnectionGone
+		}
 		emit(backend.Update{
 			Target: t,
 			Event: backend.Event{
 				Type:            backend.EventDegraded,
 				DegradedSurface: "backend",
 				DegradedMessage: msg,
-				Connection:      backend.ConnectionLost,
+				Connection:      connection,
 				ConnectionCause: cause,
 				ConnectionSince: since,
 			},
@@ -234,14 +239,14 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 		}
 		if !p.hello.Resumable {
 			// Nothing will reconnect, so the notice promises none.
-			lost(fmt.Sprintf("%s: %v", p.hello.Name, err), cause)
+			lost(fmt.Sprintf("%s: %v", p.hello.Name, err), cause, true)
 			return
 		}
 
 		// Loud once per break — then quiet, bounded retrying. A watcher that
 		// reappears without a word would look like silence; a watcher that
 		// says nothing once it is back would look broken.
-		lost(fmt.Sprintf("%s: connection lost (%v); reconnecting", p.hello.Name, err), cause)
+		lost(fmt.Sprintf("%s: connection lost (%v); reconnecting", p.hello.Name, err), cause, false)
 		attempts := 0
 		for {
 			select {

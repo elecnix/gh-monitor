@@ -242,7 +242,13 @@ func TestDaemon_EventLogRecordsWhyAWatchStreamEnded(t *testing.T) {
 				"the record carries the reason the client was told")
 			assert.Equal(t, "o", rec["target"].(map[string]any)["owner"])
 			assert.NotEmpty(t, rec["at"])
-			assert.NotNil(t, rec["served_ms"])
+			// served_ms is a duration in milliseconds: a time.Duration
+			// marshalled as-is would put its nanosecond count here, and a
+			// watch that lived a second would claim to have lived 1e9 ms.
+			served, ok := rec["served_ms"].(float64)
+			require.True(t, ok, "the record states how long the stream lived, in milliseconds")
+			assert.Less(t, served, float64(60_000), "a test watch cannot have lived a minute")
+			assert.GreaterOrEqual(t, served, float64(0))
 			return
 		}
 		select {
