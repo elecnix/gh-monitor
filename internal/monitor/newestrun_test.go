@@ -59,19 +59,21 @@ func TestJudgeCI_LiveRerunBesideACompletedSuccessIsPending(t *testing.T) {
 }
 
 func TestJudgeCI_LiveRerunUnderACompletedSuiteIsPending(t *testing.T) {
-	// The same shape inside one suite: a rerun starts before the suite's own
-	// status follows it.
-	v := view([]CheckSuite{
-		checkSuite("CI", "ci-app", "",
-			greenRun("test", ts(0)),
-			CheckRun{Name: "test", Status: "QUEUED", StartedAt: ts(time.Minute)}),
-	}, nil)
+	// The failing case #243 narrows the defect to: one name with a completed
+	// success and a newer run in progress, both attached to the SAME suite,
+	// whose own status reads COMPLETED / SUCCESS. The new-suite shape is
+	// already pending through the suite, so this is the half that read green.
+	suite := checkSuite("CI", "ci-app", "SUCCESS",
+		greenRun("build", ts(0)),
+		inProgressRun("build", ts(time.Minute)))
+	v := view([]CheckSuite{suite}, nil)
 
 	got := JudgeCI(v, CIVerdictOptions{})
 
 	assert.Empty(t, got.Failing)
-	assert.NotContains(t, got.Successful, "test")
-	assert.Equal(t, []string{"test"}, got.Pending)
+	assert.NotContains(t, got.Successful, "build", "the newer run has not completed")
+	assert.Equal(t, []string{"build"}, got.Pending)
+	assert.True(t, ChecksInFlight(v), "the two readers must agree on this payload")
 }
 
 func TestJudgeCI_OlderLiveRunThatCannotBeNewestIsAbandoned(t *testing.T) {
@@ -237,4 +239,24 @@ func TestSnapshot_RerunInItsOwnSuiteIsNotGreenOnTheFirstPoll(t *testing.T) {
 	assert.NotContains(t, s.SuccessfulChecks, "post body", "the newer run has not passed")
 	assert.NotEmpty(t, s.PendingChecks, "the newer run is in flight")
 	assert.False(t, ciAllGreen(s), "a watch must not announce green for a run it has not seen finish")
+}
+
+func TestSnapshot_RerunUnderACompletedSuiteIsNotGreen(t *testing.T) {
+	// The end-to-end failing case #243 names: the suite has already concluded,
+	// the newer run sits under it, and `ciAllGreen` returned true on the older
+	// success while `ChecksInFlight` returned true on the payload. Both must say
+	// not green.
+	suite := checkSuite("GitHub Actions", "github-actions", "SUCCESS",
+		greenRun("build", ts(0)),
+		inProgressRun("build", ts(time.Minute)))
+	pr := &PullRequest{State: "OPEN", Commits: CommitNodes{Nodes: []Commit{{Commit: CommitDetails{
+		Oid: "e47201d", CheckSuites: SuiteNodes{Nodes: []CheckSuite{suite}},
+	}}}}}
+
+	s := Snapshot(pr, SnapshotOptions{})
+
+	assert.NotContains(t, s.SuccessfulChecks, "build")
+	assert.NotEmpty(t, s.PendingChecks, "the newer run is in flight")
+	assert.False(t, ciAllGreen(s))
+	assert.True(t, ChecksInFlight(HeadCommitViewOf(pr)))
 }
