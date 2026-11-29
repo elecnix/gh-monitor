@@ -116,7 +116,12 @@ func judgeSocketOwnership(listeners []socketListener, mainPID, daemonPID int) so
 		}
 	}
 	if shares {
-		v.note = fmt.Sprintf("pid %d is taking the listening socket over from pid %d (a handoff in flight)", daemonPID, mainPID)
+		// Which of the two is the successor cannot be read from here: MAINPID
+		// names the successor before the listening socket is passed, so the
+		// daemon that answered may be either one. Name the sharing without a
+		// direction, so the note cannot point an operator at the wrong
+		// process.
+		v.note = fmt.Sprintf("pid %d and the service's main process pid %d share one listening socket (a handoff in flight, or a successor that already announced itself)", daemonPID, mainPID)
 		return v
 	}
 	v.split = fmt.Sprintf("the daemon answering doctor is pid %d, which is not the service's main process pid %d", daemonPID, mainPID)

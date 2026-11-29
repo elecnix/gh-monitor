@@ -151,10 +151,13 @@ cgroup. The rules that follow from that:
   The recovery order is the reverse of the natural one; the README's
   "When two daemons hold the path" has it.
 - **A bind proves death before reclaiming a path.** `ipc.Listen` reclaims a
-  socket path only when the probe was refused (or the path is not a socket)
-  and no live owner record names it. A probe that timed out, or that the
-  kernel turned away because the accept queue was full, is a live daemon.
-  Every daemon claims the owner record, a socket-activated one included.
+  socket path only when two witnesses agree: the liveness probe was refused,
+  found no socket at the path, or found the path gone
+  (`internal/ipc/probe_unix.go`), and no live owner record names a running
+  process (`internal/ipc/owner.go`). A probe that timed out, or that the
+  kernel turned away because the accept queue was full, is a live daemon, and
+  the path is left to it. Every daemon claims the owner record, a
+  socket-activated one included.
 
 ## Releasing
 

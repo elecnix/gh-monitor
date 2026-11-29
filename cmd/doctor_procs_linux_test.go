@@ -32,3 +32,13 @@ func TestIsGhMonitorWatcher(t *testing.T) {
 		})
 	}
 }
+
+// TestDescribeArgv_EmptyCmdline is the crash Cite found (issue #250): a process
+// mid-execve has no arguments at all, and describeArgv used to index argv[0]
+// out of a zero-length slice. doctor exists to say who holds the socket, so it
+// must report the pid it could not describe, never panic on the way there.
+func TestDescribeArgv_EmptyCmdline(t *testing.T) {
+	assert.Equal(t, "", describeArgv(nil))
+	assert.Equal(t, "", describeArgv([]string{}))
+	assert.Equal(t, "/usr/local/bin/gh-monitor", describeArgv([]string{"/usr/local/bin/gh-monitor"}))
+}

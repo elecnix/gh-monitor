@@ -148,7 +148,9 @@ func TestJudgeSocketOwnership_HandoffIsNotASplit(t *testing.T) {
 	}, 1175425, 1288331)
 
 	assert.Empty(t, v.split)
-	assert.Contains(t, v.note, "handoff in flight")
+	assert.Contains(t, v.note, "share one listening socket")
+	assert.Contains(t, v.note, "pid 1175425")
+	assert.Contains(t, v.note, "pid 1288331")
 }
 
 // TestJudgeSocketOwnership_NoDisagreement is the healthy socket-activated

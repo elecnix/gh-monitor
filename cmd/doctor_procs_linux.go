@@ -160,7 +160,14 @@ func procAge(pid int) time.Duration {
 
 // describeArgv renders the interesting part of a watcher's command line.
 func describeArgv(argv []string) string {
-	if len(argv) <= 1 {
+	if len(argv) == 0 {
+		// A process mid-execve has an empty command line, which readArgv
+		// reports with no error. A diagnostic command that names no process is
+		// worth more than one that panics on the way to telling the operator
+		// who holds the socket (issue #250).
+		return ""
+	}
+	if len(argv) == 1 {
 		return argv[0]
 	}
 	rest := argv[1:]
