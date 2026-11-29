@@ -26,6 +26,10 @@ var ErrLiveDaemon = errors.New("socket already in use by a live daemon")
 // answer is not one a starter can wait on.
 const probeTimeout = 2 * time.Second
 
+// probeDial is the liveness dial, a variable so a test can stand in a probe
+// that times out without loading the machine.
+var probeDial = net.DialTimeout
+
 // DefaultSocketPath returns the daemon socket path. It honours
 // $GH_MONITOR_SOCK, then $XDG_RUNTIME_DIR, then a per-user cache dir.
 func DefaultSocketPath() string {
@@ -46,27 +50,39 @@ func IsAbsent(err error) bool {
 }
 
 // Listen creates and listens on the Unix socket at path. If a socket file
-// already exists, it probes it: a live daemon (Dial succeeds) means another
-// process owns it, so Listen returns an error and the caller backs off; a
-// refused connection is stale only when the process recorded as owning the
-// socket is gone (see OwnerPath), and then it is removed and reused. This makes
-// concurrent autostart spawners safe — at most one daemon binds the path.
+// already exists, it probes it before touching it, and reclaims the path only
+// when that probe proves no daemon serves it (see probeDead): the connection
+// was refused or found nothing at the path, and no live process recorded as
+// owning the socket (see OwnerPath) is running.
+//
+// Everything else is a path that belongs to someone else, and Listen leaves it
+// alone: a connection that succeeds, a probe that times out, a probe the
+// kernel turned away because the accept queue is full. Reading that silence as
+// proof of death is how a runtime copy bound the path a socket-activated
+// daemon was serving (issue #250).
+//
+// The refusal names the pid it found or the error that proved nothing, so an
+// operator can tell a daemon from an unrelated process that reused the
+// recorded pid. This makes concurrent autostart spawners safe: at most one
+// daemon binds the path.
 func Listen(path string) (net.Listener, error) {
 	if err := checkPathLen(path); err != nil {
 		return nil, err
 	}
 	if _, err := os.Stat(path); err == nil {
-		// A socket file is present. Probe it before touching it.
-		c, derr := net.DialTimeout("unix", path, probeTimeout)
+		c, derr := probeDial("unix", path, probeTimeout)
 		if derr == nil {
 			_ = c.Close()
 			return nil, fmt.Errorf("socket %s: %w", path, ErrLiveDaemon)
 		}
+		if !probeDead(derr) {
+			return nil, fmt.Errorf("socket %s did not answer the liveness probe in a way that proves no daemon serves it (%v); leaving it alone (stop the daemon that serves it, or delete %s if you know it is dead): %w", path, derr, path, ErrLiveDaemon)
+		}
 		// A refused dial is also what a live daemon that is not accepting
-		// gives, so the recorded owner decides: unlinking its socket would
-		// strand it on a path nobody can reach.
-		if ownerAlive(path) {
-			return nil, fmt.Errorf("socket %s refused a connection but its recorded owner is still running (if that pid is not a gh-monitor daemon, delete %s): %w", path, OwnerPath(path), ErrLiveDaemon)
+		// gives on macOS, so the recorded owner decides: unlinking its socket
+		// would strand it on a path nobody can reach.
+		if pid, ok := liveOwnerPID(path); ok {
+			return nil, fmt.Errorf("socket %s refused a connection but its recorded owner pid %d is still running (if that pid is not a gh-monitor daemon, delete %s): %w", path, pid, OwnerPath(path), ErrLiveDaemon)
 		}
 		// Stale socket from a crashed daemon — safe to reclaim.
 		_ = os.Remove(path)

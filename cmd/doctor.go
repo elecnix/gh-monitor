@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -112,6 +113,11 @@ The process scan needs Linux /proc; the daemon half works anywhere.`,
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 					"warning: this shell has NOTIFY_SOCKET set but the resident daemon reports no service manager\n")
 			}
+			// Who serves the path is a second question from what the daemon
+			// says it serves: a second daemon can bind the same path, and the
+			// log of the daemon that answers describes only that one
+			// (issue #250).
+			splitErr := reportSocketOwnership(out, socket, info, infoErr)
 			// The daemon's own broker connection, from the log it writes
 			// (issue #223). A sub-daemon's connection is its own and is not
 			// described here.
@@ -120,7 +126,7 @@ The process scan needs Linux /proc; the daemon half works anywhere.`,
 			procs, scanErr := scanWatchers()
 			if scanErr != nil {
 				_, _ = fmt.Fprintf(out, "processes: %v\n", scanErr)
-				return nil
+				return splitErr
 			}
 			// The daemon's client list is the only evidence a watcher is
 			// attached. Without it — no daemon, an old daemon, one that did not
@@ -173,11 +179,18 @@ The process scan needs Linux /proc; the daemon half works anywhere.`,
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 					"cannot verify which watcher(s) the daemon serves (%v); nothing was stopped\n", infoErr)
 				if len(procs) == 0 {
-					return nil // no watchers to verify either: genuinely nothing to check
+					return splitErr // no watchers to verify either: nothing left but the socket's ownership
 				}
 				return fmt.Errorf("%d watcher(s) could not be verified against the daemon", len(procs))
 			}
 			if len(unlinked) == 0 {
+				// Every watcher attached is not a healthy fleet while two
+				// daemons disagree about who serves the path: the watchers
+				// attached to the daemon nobody reaches are not in this
+				// daemon's client list, and the split error names it.
+				if splitErr != nil {
+					return splitErr
+				}
 				_, _ = fmt.Fprintln(out, "ok: every watcher is served by the daemon")
 				return nil
 			}
@@ -240,6 +253,63 @@ The process scan needs Linux /proc; the daemon half works anywhere.`,
 	cmd.Flags().DurationVar(&minAge, "min-age", doctorMinAge, "How old an unattached watcher must be before --reap stops it")
 	return cmd
 }
+
+// reportSocketOwnership compares who is bound to the daemon socket with who
+// the service manager says serves it, and returns an error naming the split.
+//
+// The comparison is the point: a daemon's own log describes its own pollers
+// and its own transport, so a second daemon that bound the same path is
+// invisible in every file gh-monitor writes. Only the kernel's socket table
+// and the service manager's main pid can disagree with each other out loud
+// (issue #250).
+func reportSocketOwnership(out io.Writer, socket string, info handoff.DaemonInfo, infoErr error) error {
+	listeners, scanErr := socketListenersFn(socket)
+	mainPID, mainOK := serviceMainPIDFn(daemonServiceUnit)
+	if scanErr != nil {
+		_, _ = fmt.Fprintf(out, "socket: %v\n", scanErr)
+		return nil
+	}
+	mainPIDSay := "no service manager names a main process for " + daemonServiceUnit
+	if mainOK {
+		mainPIDSay = fmt.Sprintf("%s MainPID %d", daemonServiceUnit, mainPID)
+	}
+	daemonPID := 0
+	if infoErr == nil {
+		daemonPID = info.PID
+	}
+	v := judgeSocketOwnership(listeners, mainPID, daemonPID)
+	if len(listeners) == 0 && infoErr == nil {
+		// The daemon answered over this path, so a listening socket is there;
+		// finding none means the scan could not see it, which is not a
+		// healthy owner either.
+		_, _ = fmt.Fprintf(out, "socket: the daemon answered on %s but no listening socket at that path could be listed\n", socket)
+		return nil
+	}
+	if len(listeners) > 0 {
+		_, _ = fmt.Fprintf(out, "socket: %d listening socket(s) bound to %s\n", len(listeners), socket)
+		for _, line := range v.detail {
+			_, _ = fmt.Fprintf(out, "socket:   %s\n", line)
+		}
+	}
+	_, _ = fmt.Fprintf(out, "socket: %s\n", mainPIDSay)
+	if v.note != "" {
+		_, _ = fmt.Fprintf(out, "socket: %s\n", v.note)
+	}
+	if v.split == "" {
+		return nil
+	}
+	_, _ = fmt.Fprintf(out, "socket: SPLIT: %s\n", v.split)
+	_, _ = fmt.Fprintf(out, "socket: recover in this order: systemctl --user stop %s; stop the extra daemon by pid; systemctl --user start gh-monitor.socket; systemctl --user start %s (README, 'When two daemons hold the path')\n", daemonServiceUnit, daemonServiceUnit)
+	return fmt.Errorf("the daemon socket %s has split ownership: %s", socket, v.split)
+}
+
+// socketListenersFn lists the sockets bound to a path. A variable so a test
+// can describe a split without a second listener on this machine.
+var socketListenersFn = socketListeners
+
+// serviceMainPIDFn asks the service manager for the unit's main process. A
+// variable so a test can stand in a service manager.
+var serviceMainPIDFn = serviceMainPID
 
 // errProcessGone reports that the process a scan saw is no longer there under
 // that pid, so a signal must not be sent to whatever now holds it.
