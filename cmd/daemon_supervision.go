@@ -131,6 +131,16 @@ func (d *daemonRuntime) adoptActivated(ctx context.Context, cmd *cobra.Command) 
 	}
 	d.socketActivated = true
 	d.activated = l
+	// Record this process as the one serving the path, exactly as Listen does
+	// for a socket it bound itself (issue #250). The record is the second
+	// witness a starter has when its probe cannot complete: a daemon on a
+	// loaded machine refuses a connect, and without the record the next start
+	// would read that refusal as a crashed daemon and take the path. Listen
+	// treats a record it cannot write as fatal for the same reason.
+	if err := ipc.ClaimOwner(d.socket); err != nil {
+		_ = l.Close()
+		return err
+	}
 	return nil
 }
 

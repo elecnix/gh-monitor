@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -243,4 +244,54 @@ func TestClaimOwner_NeverShowsAnEmptyRecord(t *testing.T) {
 	}
 	close(stop)
 	<-done
+}
+
+// TestListen_KeepsASocketWhoseProbeDidNotAnswer is the bind that took a live
+// socket-activated daemon's path (issue #250): on a loaded machine the probe
+// timed out, no owner record named the daemon, and Listen read the silence as
+// a crash and unlinked the path. Only a refused connection says that nothing
+// listens; a probe that timed out, or that the kernel turned away because the
+// accept queue was full, says nothing about the daemon behind the path.
+func TestListen_KeepsASocketWhoseProbeDidNotAnswer(t *testing.T) {
+	for name, probeErr := range map[string]error{
+		"timed out":         &net.OpError{Op: "dial", Net: "unix", Err: os.ErrDeadlineExceeded},
+		"accept queue full": &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError("connect", syscall.EAGAIN)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, err := os.MkdirTemp(shortTmp(), "ghmon-silent-*.d")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			sock := filepath.Join(dir, "d.sock")
+			staleSocketFile(t, sock)
+			before, err := os.Stat(sock)
+			require.NoError(t, err)
+
+			orig := probeDial
+			probeDial = func(string, string, time.Duration) (net.Conn, error) { return nil, probeErr }
+			t.Cleanup(func() { probeDial = orig })
+
+			_, err = Listen(sock)
+			require.ErrorIs(t, err, ErrLiveDaemon, "a probe that did not answer is no proof the daemon is gone")
+			assert.Contains(t, err.Error(), "did not answer")
+			after, statErr := os.Stat(sock)
+			require.NoError(t, statErr, "the path must be left to whoever is serving it")
+			assert.True(t, os.SameFile(before, after), "the socket file must be the original, not a new bind")
+		})
+	}
+}
+
+// TestListen_RefusalNamesTheLiveOwner: an operator reading the refusal needs
+// the pid it found, to tell a daemon from an unrelated process that reused it.
+func TestListen_RefusalNamesTheLiveOwner(t *testing.T) {
+	dir, err := os.MkdirTemp(shortTmp(), "ghmon-named-*.d")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	staleSocketFile(t, sock)
+	owner := os.Getppid()
+	require.NoError(t, os.WriteFile(OwnerPath(sock), []byte(strconv.Itoa(owner)), 0o600))
+
+	_, err = Listen(sock)
+	require.ErrorIs(t, err, ErrLiveDaemon)
+	assert.Contains(t, err.Error(), "pid "+strconv.Itoa(owner))
 }

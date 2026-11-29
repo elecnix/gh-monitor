@@ -24,7 +24,7 @@ func OwnerPath(socket string) string { return socket + ".pid" }
 // it, because Listen never ran for it.
 func ClaimOwner(socket string) error {
 	return withOwnerLock(socket, func() error {
-		// Written aside and renamed into place: ownerAlive reads the record
+		// Written aside and renamed into place: liveOwnerPID reads the record
 		// without the lock, and a read between a truncate and a write would
 		// see an empty record, read it as no owner, and let a refused socket
 		// of a live daemon be reclaimed.
@@ -67,11 +67,14 @@ func recordedOwner(socket string) (int, bool) {
 	return pid, true
 }
 
-// ownerAlive reports whether a process other than this one is recorded as
-// serving socket and still exists. No record means a daemon from before the
-// record existed, or one that never wrote it, and is read as not alive: that
-// is the behaviour Listen always had.
-func ownerAlive(socket string) bool {
+// liveOwnerPID returns the process recorded as serving socket when it is still
+// running and is not this one. No record means a daemon from before the record
+// existed, or one that never wrote it, and is read as no owner: that is the
+// behaviour Listen always had.
+func liveOwnerPID(socket string) (int, bool) {
 	pid, ok := recordedOwner(socket)
-	return ok && pid != os.Getpid() && processExists(pid)
+	if !ok || pid == os.Getpid() || !processExists(pid) {
+		return 0, false
+	}
+	return pid, true
 }

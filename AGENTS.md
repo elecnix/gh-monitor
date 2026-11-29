@@ -143,7 +143,18 @@ cgroup. The rules that follow from that:
   started through the CLI.
 - **`gh monitor doctor` is the fleet's source of truth.** A daemon's log can
   only describe its own pollers; anything polling outside them is invisible
-  everywhere else.
+  everywhere else. It also joins the kernel's socket table to the service
+  manager: the listening sockets bound to the path, with every process holding
+  each one, against `gh-monitor-daemon.service`'s `MainPID`. Two listening
+  sockets on one path, or an answering daemon that is not `MainPID`, is a
+  split, and doctor fails rather than printing `ok` ([#250](https://github.com/elecnix/gh-monitor/issues/250)).
+  The recovery order is the reverse of the natural one; the README's
+  "When two daemons hold the path" has it.
+- **A bind proves death before reclaiming a path.** `ipc.Listen` reclaims a
+  socket path only when the probe was refused (or the path is not a socket)
+  and no live owner record names it. A probe that timed out, or that the
+  kernel turned away because the accept queue was full, is a live daemon.
+  Every daemon claims the owner record, a socket-activated one included.
 
 ## Releasing
 

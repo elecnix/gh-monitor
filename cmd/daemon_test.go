@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -893,6 +894,14 @@ func TestDaemon_ActivatedSocketIsUsedAndKept(t *testing.T) {
 	require.NotNil(t, d.activated, "an activated listener must be adopted")
 	assert.True(t, d.socketActivated)
 	assert.Equal(t, path, d.socket, "the path must come from the listener, not the flag")
+
+	// The owner record is the witness a later start has when its probe cannot
+	// complete, and it has to name this daemon: without it a start whose probe
+	// timed out on a loaded machine reads the refusal as a crashed daemon and
+	// binds the path the activated socket is serving (issue #250).
+	raw, err := os.ReadFile(ipc.OwnerPath(path))
+	require.NoError(t, err, "an activated daemon must record itself as the socket's owner")
+	assert.Equal(t, strconv.Itoa(os.Getpid()), strings.TrimSpace(string(raw)))
 }
 
 // TestAutostart_RespectsOptOut is the policy a review found could be bypassed:

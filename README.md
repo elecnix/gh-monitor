@@ -556,6 +556,21 @@ What each piece does:
 - **Reload spawns from inside the daemon.** `gh monitor reload` (and `systemctl --user reload`) asks the _daemon_ to start its successor, so the successor inherits the unit's cgroup and `INVOCATION_ID`. A successor started by a client would land outside the unit and be killed with it, so a daemon reports that it is being asked to hand off to a process from a different service instance and **refuses** — one healthy daemon keeps serving instead of two daemons taking turns dying.
 - **The relaunch stays on.** `GH_MONITOR_REEXEC` is not set in the unit: the daemon runs from its content-addressed copy, so the installed file is writable and self-update works under systemd.
 
+##### When two daemons hold the path
+
+A daemon that binds the path while the socket unit is serving it unlinks the manager's socket, and from then on two processes each believe they own it. Wake events stop, because the broker connection belongs to the process nobody can reach, and `doctor` names whichever daemon it dialed. The bind refuses a path whose liveness probe did not prove the daemon is gone, and a socket-activated daemon records itself as the path's owner, so a start on a loaded machine can no longer read a slow probe as a crashed daemon ([#250](https://github.com/elecnix/gh-monitor/issues/250)). When it has still happened, `doctor` reports the split: it compares the listening sockets the kernel says are bound to the path with the `MainPID` systemd reports for `gh-monitor-daemon.service`, and fails instead of printing `ok`.
+
+Recover in the reverse of the natural order. Restarting the socket unit first fails with `Socket service gh-monitor-daemon.service already active, refusing`, and leaves the socket unit inactive:
+
+```sh
+systemctl --user stop gh-monitor-daemon    # 1. the unit's daemon stops
+kill <pid doctor named>                    # 2. the daemon that is not the unit's
+systemctl --user restart gh-monitor.socket # 3. the manager binds the path again
+systemctl --user start gh-monitor-daemon   # 4. the daemon serves the path
+```
+
+Step 3 is a `restart` because a socket unit that is still active has kept the listening socket it bound before the path was taken, so it has to rebind the path; on a socket unit that failed, `restart` starts it.
+
 #### Watching the fleet: `gh monitor doctor`
 
 Polling belongs to the daemon alone. A `monitor` process that cannot reach its daemon reports an error and asks for the daemon to be restarted — it never falls back to polling by itself, because a watcher outside the daemon is invisible to the daemon's log, unaffected by broker coverage, immune to upgrades, and spending the same GitHub quota as everybody else. Enough of them exhaust the account's GraphQL budget and break unrelated `gh` commands.
@@ -567,7 +582,7 @@ gh monitor doctor            # report; exit non-zero if any watcher polls alone
 gh monitor doctor --reap     # also stop unattached watchers older than --min-age (default 5m)
 ```
 
-It lists the resident daemon (pid, socket, whether it is supervised or socket-activated, and every connected client with the targets it watches), scans the machine for every running `gh-monitor` watcher, and says which ones the daemon is not serving. A watcher younger than `--min-age` is reported as _just started_, not as an orphan, so reaping never races a client that is still connecting. The process scan needs Linux `/proc`; the daemon's own report works everywhere.
+It lists the resident daemon (pid, socket, whether it is supervised or socket-activated, and every connected client with the targets it watches), scans the machine for every running `gh-monitor` watcher, and says which ones the daemon is not serving. It also joins the kernel's socket table to the service manager: every listening socket bound to the path, with the processes holding each one, and the `MainPID` of `gh-monitor-daemon.service`. Two listening sockets on one path, or a daemon that answered under a pid other than `MainPID`, is a split, and `doctor` names the pids instead of printing `ok` ([#250](https://github.com/elecnix/gh-monitor/issues/250)). A watcher younger than `--min-age` is reported as _just started_, not as an orphan, so reaping never races a client that is still connecting. The process scan and the socket-owner scan need Linux `/proc`; the daemon's own report works everywhere.
 
 #### Broker transport (optional)
 
