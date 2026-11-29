@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -948,4 +949,39 @@ func TestSubdaemonChildEnvDropsNotifySocket(t *testing.T) {
 	for _, kv := range env {
 		assert.False(t, strings.HasPrefix(kv, "NOTIFY_SOCKET="), "child inherited %q", kv)
 	}
+}
+
+// TestDaemon_ShutdownClosesAConnectionThatNeverAsked pins the other side of
+// the closing frame (issue #246): a client that connects and sends nothing is
+// blocked in a read Serve cannot interrupt, so the daemon has to close the
+// connection itself when it stops. Without it, shutting down would wait on a
+// connection that will never speak.
+func TestDaemon_ShutdownClosesAConnectionThatNeverAsked(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(errors.New("test finished")) })
+
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return openPR(), nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	srv := bindTestServer(t, ctx, h, shortSocket(t, "ghmon-silent-*.d"))
+
+	// A liveness probe that connected and stopped, or a client that died
+	// between its connect and its request.
+	conn, err := net.Dial("unix", listenerPath(srv.listener))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	// The server greets every connection, then waits for a request that this
+	// one will never send.
+	br := bufio.NewReader(conn)
+	_, err = br.ReadString('\n')
+	require.NoError(t, err, "the server greets a connection before it waits for a request")
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+
+	srv.shutdown("handing the socket to its successor")
+
+	_, rerr := br.ReadString('\n')
+	assert.ErrorIs(t, rerr, io.EOF,
+		"a connection that never sent a request must be closed when the daemon stops")
 }
