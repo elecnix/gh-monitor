@@ -794,11 +794,9 @@ func (s hubSource) Watch(ctx context.Context, t backend.Target, opts backend.Wat
 // reach the client in the closing frame, and the client repeats them in the
 // notice it raises, so an operator reads why the watch reconnected instead of
 // a bare "connection lost".
-var (
-	// errDaemonStopped is a daemon that was asked to stop (SIGTERM, SIGINT,
-	// a service restart).
-	errDaemonStopped = errors.New("daemon stopped")
-)
+// errDaemonStopped is a daemon that was asked to stop: SIGTERM, SIGINT, or a
+// service restart.
+var errDaemonStopped = errors.New("the daemon was stopped")
 
 // handoffStopped is the reason a daemon that handed its socket to a successor
 // gives the watches it leaves behind: they reconnect to the successor.
