@@ -224,17 +224,32 @@ server → {"update":{"target":{...},"event":{"type":"merged"},"terminal":true,"
 server → {"done":true}
 ```
 
+A server that gives a watch up while the watch itself is not finished, because
+it is stopping or handing its socket to a successor, says so instead of
+dropping the connection:
+
+```
+server → {"closing":"handing the socket to its successor"}
+```
+
+A resumable client reconnects, as it does after a break, and can tell its own
+reader that the server closed the stream on purpose rather than losing it. The
+client's reconnect notices carry `connection`, `connection_cause` (`closed` or
+`broken`) and `connection_since` in their event, so a consumer knows the target
+reading it holds stopped being refreshed, and why ([#246](https://github.com/elecnix/gh-monitor/issues/246)).
+
 The hello is where partial registration happens: `capabilities` and `kinds` are
 what the server claims, and `gh monitor` registers exactly that. Omit `kinds` to
 claim every kind — a strong claim, since everything will then be routed to you.
 
-| Frame              | Meaning                                                     |
-| ------------------ | ----------------------------------------------------------- |
-| `{"update":{...}}` | One change.                                                 |
-| `{"status":{...}}` | The answer to `{"op":"read"}`.                              |
-| `{"result":{...}}` | The answer to a mutation op.                                |
-| `{"done":true}`    | End of stream. The watch finished.                          |
-| `{"error":"..."}`  | End of stream with a failure; reported as a degraded event. |
+| Frame              | Meaning                                                      |
+| ------------------ | ------------------------------------------------------------ |
+| `{"update":{...}}` | One change.                                                  |
+| `{"status":{...}}` | The answer to `{"op":"read"}`.                               |
+| `{"result":{...}}` | The answer to a mutation op.                                 |
+| `{"done":true}`    | End of stream. The watch finished.                           |
+| `{"error":"..."}`  | End of stream with a failure; reported as a degraded event.  |
+| `{"closing":"…"}`  | The server is closing a watch that is not finished, and why. |
 
 ### Coverage
 

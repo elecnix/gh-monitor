@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -188,4 +189,118 @@ done:
 	assert.Equal(t, "o", fv["target"].(map[string]any)["owner"], "the failover names the watch that moved")
 	assert.NotEmpty(t, fv["reason"], "the failover says why the watch moved")
 	assert.NotEmpty(t, fv["at"], "the failover says when it happened")
+}
+
+// TestDaemon_EventLogRecordsWhyAWatchStreamEnded is the acceptance test for
+// the daemon's side of a dropped stream (issue #223, #246): the client can
+// report only that its stream ended, so the daemon records why it ended —
+// whether the client hung up, the daemon stopped, or the write failed.
+//
+// A daemon started detached writes its stderr to /dev/null, so this record is
+// the only place that answer survives.
+func TestDaemon_EventLogRecordsWhyAWatchStreamEnded(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "events")
+	w, err := eventlog.New(logDir, 5)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(errors.New("test finished")) })
+
+	var fetches int64
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		fetches++
+		return openPR(), nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	sock := shortSocket(t, "ghmon-watchend-*.d")
+	l, err := ipc.Listen(sock)
+	require.NoError(t, err)
+	srv := bindTestServerConfigured(t, ctx, h, l, nil, func(s *daemonServer) { s.evlog = w })
+
+	tr, err := remote.ParseEndpoint("unix:" + sock)
+	require.NoError(t, err)
+	provider, err := remote.Connect(ctx, tr)
+	require.NoError(t, err)
+	ch, err := provider.Watch(ctx, daemonTarget(), backend.WatchOptions{Interval: time.Hour, ResumeID: "watcher-1"})
+	require.NoError(t, err)
+	collectUntil(t, ch, backend.EventFirstPoll)
+
+	// The daemon hands its socket to a successor and leaves.
+	srv.shutdown(handoffStopped)
+
+	deadline := time.After(5 * time.Second)
+	for {
+		records := recordsOfKind(readLogRecords(t, logDir), eventlog.KindWatchEnd)
+		if len(records) > 0 {
+			rec := records[0]
+			assert.Equal(t, "server-closing", rec["reason"],
+				"the daemon stopped while the watch was attached")
+			assert.Equal(t, handoffStopped, rec["closing"],
+				"the record carries the reason the client was told")
+			assert.Equal(t, "o", rec["target"].(map[string]any)["owner"])
+			assert.NotEmpty(t, rec["at"])
+			assert.NotNil(t, rec["served_ms"])
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("every watch stream that ends must be recorded with why")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+// TestDaemon_EventLogRecordsAClientThatHungUp: a watch a client stops is the
+// ordinary ending, and the record must not call it a daemon stop. The two
+// read the same to a client that reconnects, and only this side can tell them
+// apart.
+func TestDaemon_EventLogRecordsAClientThatHungUp(t *testing.T) {
+	dir := t.TempDir()
+	logDir := filepath.Join(dir, "events")
+	w, err := eventlog.New(logDir, 5)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = w.Close() })
+
+	ctx, cancel := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { cancel(errors.New("test finished")) })
+
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return openPR(), nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	sock := shortSocket(t, "ghmon-watchend-*.d")
+	l, err := ipc.Listen(sock)
+	require.NoError(t, err)
+	bindTestServerConfigured(t, ctx, h, l, nil, func(s *daemonServer) { s.evlog = w })
+
+	tr, err := remote.ParseEndpoint("unix:" + sock)
+	require.NoError(t, err)
+	provider, err := remote.Connect(ctx, tr)
+	require.NoError(t, err)
+	watchCtx, stopWatch := context.WithCancel(context.Background())
+	ch, err := provider.Watch(watchCtx, daemonTarget(), backend.WatchOptions{Interval: time.Hour, ResumeID: "watcher-1"})
+	require.NoError(t, err)
+	collectUntil(t, ch, backend.EventFirstPoll)
+
+	stopWatch()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		records := recordsOfKind(readLogRecords(t, logDir), eventlog.KindWatchEnd)
+		if len(records) > 0 {
+			assert.Equal(t, "client-gone", records[0]["reason"],
+				"a watcher that hung up is not a daemon that stopped")
+			assert.Empty(t, records[0]["closing"], "the server told a departed client nothing")
+			return
+		}
+		select {
+		case <-deadline:
+			t.Fatal("a watch the client stopped must be recorded")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }

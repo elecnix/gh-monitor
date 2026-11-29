@@ -183,6 +183,30 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 			At: time.Now(),
 		})
 	}
+	// since is when the current loss began, carried into the restored notice
+	// so the gap is stated as one interval rather than two timestamps a
+	// reader has to line up.
+	var since string
+	// lost is the reader's side of a dropped stream (issue #246). The degrade
+	// notice says what happened to a watcher; this one carries the state that
+	// decides whether the target reading a consumer holds is still current,
+	// and the cause that says whether the server closed the stream on purpose
+	// or the transport broke.
+	lost := func(msg, cause string) {
+		since = time.Now().UTC().Format(time.RFC3339)
+		emit(backend.Update{
+			Target: t,
+			Event: backend.Event{
+				Type:            backend.EventDegraded,
+				DegradedSurface: "backend",
+				DegradedMessage: msg,
+				Connection:      backend.ConnectionLost,
+				ConnectionCause: cause,
+				ConnectionSince: since,
+			},
+			At: time.Now(),
+		})
+	}
 
 	backoff := reconnectStart
 	for {
@@ -203,15 +227,21 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 		if clean || ctx.Err() != nil {
 			return
 		}
+		cause := backend.ConnectionBroken
+		var closed closedError
+		if errors.As(err, &closed) {
+			cause = backend.ConnectionClosed
+		}
 		if !p.hello.Resumable {
-			degrade(err)
+			// Nothing will reconnect, so the notice promises none.
+			lost(fmt.Sprintf("%s: %v", p.hello.Name, err), cause)
 			return
 		}
 
 		// Loud once per break — then quiet, bounded retrying. A watcher that
 		// reappears without a word would look like silence; a watcher that
 		// says nothing once it is back would look broken.
-		degrade(fmt.Errorf("connection lost (%v); reconnecting", err))
+		lost(fmt.Sprintf("%s: connection lost (%v); reconnecting", p.hello.Name, err), cause)
 		attempts := 0
 		for {
 			select {
@@ -241,8 +271,11 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 			emit(backend.Update{
 				Target: t,
 				Event: backend.Event{
-					Type:   backend.EventDegraded,
-					Notice: fmt.Sprintf("✅ reconnected to %s; resuming the watch from where it left off", p.hello.Name),
+					Type:            backend.EventDegraded,
+					Notice:          fmt.Sprintf("✅ reconnected to %s; resuming the watch from where it left off", p.hello.Name),
+					Connection:      backend.ConnectionRestored,
+					ConnectionCause: cause,
+					ConnectionSince: since,
 				},
 				At: time.Now(),
 			})
@@ -251,6 +284,14 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 			break
 		}
 	}
+}
+
+// closedError is a watch stream the server ended on purpose, with the reason
+// it gave in the closing frame.
+type closedError struct{ reason string }
+
+func (e closedError) Error() string {
+	return fmt.Sprintf("daemon closed the stream (%s)", e.reason)
 }
 
 // stream reads frames from an established watch until it ends cleanly
@@ -283,6 +324,12 @@ func (p *Provider) stream(ctx context.Context, t backend.Target, br *bufio.Reade
 			return true, nil
 		case frame.Done:
 			return true, nil
+		case frame.Closing != "":
+			// The server is giving the watch up on purpose and says why
+			// (issue #246): a daemon handing its socket to a successor, or
+			// stopping. That is not a broken stream, and the reconnect that
+			// follows must say so.
+			return false, closedError{reason: frame.Closing}
 		case frame.Update != nil:
 			if !emit(*frame.Update) {
 				return true, nil

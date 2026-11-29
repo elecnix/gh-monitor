@@ -51,10 +51,13 @@ func Render(u backend.Update, p prefs.Preferences, interval time.Duration) Notif
 	// state to interpolate, so no template applies.
 	if u.Event.Notice != "" {
 		return Notification{
-			Type:      string(u.Event.Type),
-			PRLabel:   degradedLabel(opts),
-			Message:   u.Event.Notice,
-			Timestamp: u.At,
+			Type:            string(u.Event.Type),
+			PRLabel:         degradedLabel(opts),
+			Message:         u.Event.Notice,
+			Timestamp:       u.At,
+			Connection:      u.Event.Connection,
+			ConnectionCause: u.Event.ConnectionCause,
+			ConnectionSince: u.Event.ConnectionSince,
 		}
 	}
 	if u.Event.Type == EventDegraded {
@@ -82,10 +85,13 @@ func Render(u backend.Update, p prefs.Preferences, interval time.Duration) Notif
 			}
 		}
 		return Notification{
-			Type:      string(EventDegraded),
-			PRLabel:   label,
-			Message:   msg,
-			Timestamp: u.At,
+			Type:            string(EventDegraded),
+			PRLabel:         label,
+			Message:         msg,
+			Timestamp:       u.At,
+			Connection:      u.Event.Connection,
+			ConnectionCause: u.Event.ConnectionCause,
+			ConnectionSince: u.Event.ConnectionSince,
 		}
 	}
 

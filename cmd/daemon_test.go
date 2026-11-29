@@ -145,14 +145,14 @@ func bindTestServerConfigured(t *testing.T, ctx context.Context, h *hub.Hub, l n
 	// A derived context is what makes a handoff complete: the successor's fd
 	// pass triggers shutdown, which must close every client connection — the
 	// signal watchers use to reconnect to the successor.
-	serveCtx, cancel := context.WithCancel(ctx)
+	serveCtx, cancel := context.WithCancelCause(ctx)
 	var handedOff atomic.Bool
 	srv := &daemonServer{
 		hub:       h,
 		listener:  l,
 		routes:    routes,
 		handedOff: &handedOff,
-		shutdown:  func() { cancel(); _ = l.Close() },
+		shutdown:  func(reason string) { cancel(errors.New(reason)); _ = l.Close() },
 		// The real daemon fills these in; the in-process test server does too,
 		// so OpInfo and the client registry are exercised rather than stubbed.
 		socket:  listenerPath(l),
@@ -165,7 +165,7 @@ func bindTestServerConfigured(t *testing.T, ctx context.Context, h *hub.Hub, l n
 	}
 	var wg sync.WaitGroup
 	t.Cleanup(func() {
-		cancel()
+		cancel(errors.New("test finished"))
 		_ = l.Close()
 		wg.Wait()
 	})
@@ -700,6 +700,7 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 	// The watcher must ride across: a loud break, a reconnect, and then only
 	// the delta — never a replay of the state it was already shown.
 	var sawDegraded, sawReconnect, sawReplay, sawDelta bool
+	var breakNotice backend.Update
 	// Generous, because this is a daemon cycle: a socket handoff, a client
 	// noticing the break, and three reconnect attempts with backoff. Ten seconds
 	// is enough on an idle machine and not on a loaded one — which is where it
@@ -717,6 +718,9 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 				sawReconnect = true
 			case u.Event.Type == backend.EventDegraded:
 				sawDegraded = true
+				if breakNotice.Event.Connection == "" {
+					breakNotice = u
+				}
 			case u.Event.Type == backend.EventFirstPoll:
 				sawReplay = true
 			case u.Event.Type == backend.EventNewGeneralComments:
@@ -733,6 +737,14 @@ func TestDaemon_UpgradeHandoff(t *testing.T) {
 		}
 	}
 	assert.True(t, sawDegraded, "the break must be loud, never silent")
+	// A handoff is a planned close, and the watcher must be able to say so: a
+	// notice that calls it a broken connection is the undiagnosable case this
+	// test exists for (issue #246).
+	assert.Equal(t, backend.ConnectionLost, breakNotice.Event.Connection)
+	assert.Equal(t, backend.ConnectionClosed, breakNotice.Event.ConnectionCause,
+		"a handoff closes the stream on purpose, so it is not a break")
+	assert.Contains(t, breakNotice.Event.DegradedMessage, handoffStopped,
+		"the notice must carry the daemon's reason for closing the stream")
 	assert.True(t, sawReconnect, "the watcher must announce it reconnected")
 	assert.True(t, sawDelta, "the watcher must receive the change the new daemon fetched")
 	assert.False(t, sawReplay, "the watcher must not see a second first poll")

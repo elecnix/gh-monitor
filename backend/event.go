@@ -53,6 +53,22 @@ const (
 	EventAllClear EventType = "all-clear"
 )
 
+// The values of Event.Connection and Event.ConnectionCause (issue #246).
+const (
+	// ConnectionLost marks the notice raised when a watch's stream ends and
+	// the client starts reconnecting.
+	ConnectionLost = "lost"
+	// ConnectionRestored marks the notice raised when the stream is back.
+	ConnectionRestored = "restored"
+
+	// ConnectionClosed is a stream the server ended on purpose, with a
+	// closing frame that says why.
+	ConnectionClosed = "closed"
+	// ConnectionBroken is a stream that ended without an end-of-stream or
+	// closing frame.
+	ConnectionBroken = "broken"
+)
+
 // AllEventTypes returns every event type in declaration order, so the same
 // order as the constants above. Callers that need to enumerate the vocabulary
 // — `gh monitor --events` validation is the one that matters — read it here
@@ -170,6 +186,25 @@ type Event struct {
 	// there is no target state to interpolate. A backend that has nothing of
 	// the kind to report simply leaves it empty.
 	Notice string `json:"notice,omitempty"`
+
+	// Connection is set on the notices a client raises about its own stream
+	// to the serving backend (issue #246): ConnectionLost when the stream
+	// ended and the client is reconnecting, ConnectionRestored when the
+	// stream is back. Between the two, the target state a reader holds is
+	// the last one read before the loss, and nothing newer can arrive, so a
+	// reader that renders it must not present it as current.
+	Connection string `json:"connection,omitempty"`
+
+	// ConnectionCause says how the stream ended, on both connection
+	// notices: ConnectionClosed when the server ended it on purpose and
+	// said why (a daemon handing its socket to a successor, or stopping),
+	// ConnectionBroken when it ended without a word, which is a crash, a
+	// kill, or a transport fault between the two ends.
+	ConnectionCause string `json:"connection_cause,omitempty"`
+
+	// ConnectionSince is an RFC 3339 timestamp of when the stream was lost,
+	// on both connection notices, so the restored notice states the gap.
+	ConnectionSince string `json:"connection_since,omitempty"`
 
 	// Detail is an optional pre-rendered body for the event. The built-in
 	// poller leaves it empty and lets the renderer build one from the

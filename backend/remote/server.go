@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/elecnix/gh-monitor/backend"
 )
@@ -41,6 +43,49 @@ type ServerConfig struct {
 	// handled=false to let Serve answer "unsupported op" as usual. The
 	// shared-poller daemon uses this for its upgrade handoff (issue #73).
 	HandleOp func(ctx context.Context, conn io.ReadWriter, req Request) (handled bool, err error)
+	// OnWatchEnd, when set, is called once for every watched stream that
+	// ends, with why it ended and the reason the server gave the client
+	// when it closed the stream itself. The daemon uses it to record the
+	// ending in its event log, so a dropped watch is a fact on disk rather
+	// than a guess (issue #223, #246).
+	OnWatchEnd func(WatchEnd)
+}
+
+// Why a watch stream ended, as reported to ServerConfig.OnWatchEnd.
+const (
+	// WatchEndFinished is the source closing its channel: the target is done,
+	// or the source has nothing more to say and the client should stop.
+	WatchEndFinished = "finished"
+	// WatchEndClientGone is the client hanging up, which is the ordinary end
+	// of a watch somebody stopped.
+	WatchEndClientGone = "client-gone"
+	// WatchEndServerClosing is the server stopping while the watch was
+	// attached: a shutdown, a reload, or a socket handoff to a successor.
+	WatchEndServerClosing = "server-closing"
+	// WatchEndWriteFailed is the server failing to write a frame it had, so
+	// the connection is gone even though the client has not hung up yet.
+	WatchEndWriteFailed = "write-failed"
+)
+
+// WatchEnd is one watch stream that ended.
+//
+// It exists because the client is the only party that sees a dropped stream:
+// the daemon's own log recorded nothing, so whether a stream ended at the
+// proxy or at the daemon could not be answered after the fact (issue #223).
+// The reason separates a client that left from a daemon that stopped, and the
+// closing reason is what the server told the client.
+type WatchEnd struct {
+	// Target is what the watch was about.
+	Target backend.Target `json:"target"`
+	// Reason is one of the WatchEnd constants.
+	Reason string `json:"reason"`
+	// Closing is the reason the server gave the client in its closing frame,
+	// empty when the stream ended without one.
+	Closing string `json:"closing,omitempty"`
+	// Served is how long the stream lived.
+	Served time.Duration `json:"served_ms"`
+	// At is when the stream ended.
+	At time.Time `json:"at"`
 }
 
 // CoverageSource streams a server's coverage entries: its full set first,
@@ -141,22 +186,60 @@ func serveWatch(ctx context.Context, conn io.Writer, cfg ServerConfig, req Reque
 	if cfg.Source == nil {
 		return writeJSON(conn, Frame{Error: fmt.Sprintf("backend %q does not provide a source", cfg.Name)})
 	}
+	started := time.Now()
 	ch, err := cfg.Source.Watch(ctx, req.Target, req.Options)
 	if err != nil {
 		return writeJSON(conn, Frame{Error: err.Error()})
 	}
+	end := func(reason, closing string) {
+		if cfg.OnWatchEnd == nil {
+			return
+		}
+		cfg.OnWatchEnd(WatchEnd{
+			Target:  req.Target,
+			Reason:  reason,
+			Closing: closing,
+			Served:  time.Since(started),
+			At:      time.Now(),
+		})
+	}
 	for {
+		// The check comes before the select: when the server stops, the
+		// client's own hang-up (the connection closing) and the source
+		// closing its channel can both be ready at the same instant, and the
+		// client must be told the server stopped rather than see a bare EOF
+		// (issue #246).
+		if ctx.Err() != nil {
+			cause := context.Cause(ctx)
+			if errors.Is(cause, context.Canceled) {
+				// The client hung up: nothing to tell it, and nothing broke.
+				end(WatchEndClientGone, "")
+				return ctx.Err()
+			}
+			// The watch itself is not finished: the server is stopping, and
+			// it says why. A bare close reads to the client as a crash, which
+			// is what made a planned handoff undiagnosable (issue #246).
+			closing := "daemon stopping"
+			if cause != nil {
+				closing = cause.Error()
+			}
+			_ = writeJSON(conn, Frame{Closing: closing})
+			end(WatchEndServerClosing, closing)
+			return ctx.Err()
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			// The check above owns this case; loop to it.
 		case u, open := <-ch:
 			if !open {
 				// The end-of-stream frame is what tells the client the watch
 				// finished rather than broke.
+				end(WatchEndFinished, "")
 				return writeJSON(conn, Frame{Done: true})
 			}
 			update := u
 			if err := writeJSON(conn, Frame{Update: &update}); err != nil {
+				end(WatchEndWriteFailed, "")
 				return err
 			}
 		}

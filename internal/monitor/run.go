@@ -169,9 +169,18 @@ type Notification struct {
 	PRUrl     string `json:"pr_url,omitempty"`
 	CommitUrl string `json:"commit_url,omitempty"`
 	// RunID and Conclusion are set for workflow-run events (run-* types).
-	RunID      int       `json:"run_id,omitempty"`
-	Conclusion string    `json:"conclusion,omitempty"`
-	Timestamp  time.Time `json:"timestamp"`
+	RunID      int    `json:"run_id,omitempty"`
+	Conclusion string `json:"conclusion,omitempty"`
+	// Connection, ConnectionCause and ConnectionSince carry the client's own
+	// stream state through the rendering unchanged (issue #246). Timestamp is
+	// when the update was produced; a consumer that keeps a target reading
+	// needs the connection fields to know whether that reading is still the
+	// newest thing that exists, and the cause to tell a daemon that closed
+	// the stream on purpose from one that broke.
+	Connection      string    `json:"connection,omitempty"`
+	ConnectionCause string    `json:"connection_cause,omitempty"`
+	ConnectionSince string    `json:"connection_since,omitempty"`
+	Timestamp       time.Time `json:"timestamp"`
 }
 
 // RunOptions configures a monitor run.

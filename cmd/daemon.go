@@ -175,8 +175,11 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 	// socket bind, the hub, sub-daemon supervision — stops through this ctx,
 	// and registering the handler before binding means a client that sees the
 	// socket come up can always stop the daemon with SIGTERM.
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// The cancellation carries a cause: a watch whose stream ends because the
+	// daemon is stopping has to tell its client why, or the client reports a
+	// planned handoff as a broken connection (issue #246).
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
@@ -189,7 +192,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 			// disappearance (issue #193). A handoff is not a stop: the
 			// predecessor hands the socket over and exits without this.
 			_ = sdnotify.Stopping()
-			cancel()
+			cancel(errDaemonStopped)
 		case <-ctx.Done():
 		}
 	}()
@@ -368,7 +371,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		started:         time.Now(),
 		clients:         newClientRegistry(),
 		respawn:         d.spawnSuccessor,
-		shutdown:        func() { cancel(); _ = listener.Close() },
+		shutdown:        func(reason string) { cancel(errors.New(reason)); _ = listener.Close() },
 	}
 
 	// Two wait groups, because a WaitGroup requires every Add to precede the
@@ -511,7 +514,7 @@ func (srv *daemonServer) handleHandoffOp(ctx context.Context, conn io.ReadWriter
 		// the listener and cancelling ctx ends the accept loop and every
 		// client connection; runDaemon's defers skip the socket removal
 		// because handedOff is set.
-		srv.shutdown()
+		srv.shutdown(handoffStopped)
 		return true, nil
 	}
 	return false, nil
@@ -606,6 +609,21 @@ func daemonFailoverObserver(w *eventlog.Writer) mux.FailoverObserver {
 	}
 	return func(target backend.Target, from, reason string, at time.Time) {
 		sink.logFailover(target, from, reason, at)
+	}
+}
+
+// daemonWatchEndObserver records every watch stream that ended: the target,
+// why it ended, and the reason the server gave the client when it closed the
+// stream itself (issue #223, #246). It is the only place a dropped watch is a
+// fact rather than an inference: the client reports the loss it sees, and the
+// daemon says what happened at its end.
+func daemonWatchEndObserver(w *eventlog.Writer) func(remote.WatchEnd) {
+	sink := newEventLogSink(w)
+	if sink == nil {
+		return nil
+	}
+	return func(end remote.WatchEnd) {
+		sink.log(eventlog.NewWatchEndRecord(end.Target, end.Reason, end.Closing, end.Served, end.At))
 	}
 }
 
@@ -772,6 +790,20 @@ func (s hubSource) Watch(ctx context.Context, t backend.Target, opts backend.Wat
 	return out, nil
 }
 
+// The reasons a daemon gives a watch it is closing itself (issue #246). They
+// reach the client in the closing frame, and the client repeats them in the
+// notice it raises, so an operator reads why the watch reconnected instead of
+// a bare "connection lost".
+var (
+	// errDaemonStopped is a daemon that was asked to stop (SIGTERM, SIGINT,
+	// a service restart).
+	errDaemonStopped = errors.New("daemon stopped")
+)
+
+// handoffStopped is the reason a daemon that handed its socket to a successor
+// gives the watches it leaves behind: they reconnect to the successor.
+const handoffStopped = "handing the socket to its successor"
+
 // daemonServer carries what serving one connection needs beyond the hub: the
 // listener (for the upgrade handoff's fd pass), the shutdown hook that lets a
 // successor daemon take over mid-flight (issue #73), and — when sub-daemons
@@ -785,7 +817,7 @@ type daemonServer struct {
 	safety    time.Duration    // coveredSafetyInterval; 0 turns the safety fetch off
 	handedOff *atomic.Bool
 	evlog     *eventlog.Writer // the daemon's event log; nil when it is off
-	shutdown  func()
+	shutdown  func(reason string)
 	// socket and info describe this daemon start to a successor and to
 	// `gh monitor doctor`; clients is what it is serving right now; respawn
 	// starts this daemon's successor for a supervised reload (issue #193).
@@ -828,26 +860,45 @@ func serveClient(ctx context.Context, srv *daemonServer, conn net.Conn) {
 		// the handoff ops below transfer this daemon's state to its
 		// successor when an upgraded daemon starts (issue #73).
 		Resumable: true,
+		// Every watch that ends is a fact worth keeping: a client that
+		// reconnects cannot say whether the stream ended at the proxy in
+		// front of this daemon or at the daemon itself, and the daemon's own
+		// stdout goes to /dev/null when it is detached (issue #223).
+		OnWatchEnd: daemonWatchEndObserver(srv.evlog),
 		HandleOp: func(ctx context.Context, conn io.ReadWriter, req remote.Request) (bool, error) {
 			return srv.handleHandoffOp(ctx, conn, req)
 		},
 	}
-	// Reads inside Serve are not context-aware, so closing the connection is
-	// what unblocks them when the daemon shuts down.
-	done := make(chan struct{})
-	defer close(done)
+	// A read inside Serve is not context-aware, so closing the connection is
+	// what unblocks one when the daemon shuts down. The close waits for Serve
+	// to return: an attached watch is told why the stream is ending in a
+	// closing frame, and closing the connection first would turn that planned
+	// stop back into the bare EOF this change exists to remove (issue #246).
+	served := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
-		case <-done:
+			select {
+			case <-served:
+			case <-time.After(closingWriteGrace):
+				_ = conn.Close()
+			}
+		case <-served:
 		}
 	}()
 
-	if err := remote.Serve(ctx, conn, cfg); err != nil && ctx.Err() == nil && !isDisconnect(err) {
-		_, _ = fmt.Fprintf(os.Stderr, "gh-monitor: serve client: %v\n", err)
+	serr := remote.Serve(ctx, conn, cfg)
+	close(served)
+	if serr != nil && ctx.Err() == nil && !isDisconnect(serr) {
+		_, _ = fmt.Fprintf(os.Stderr, "gh-monitor: serve client: %v\n", serr)
 	}
 }
+
+// closingWriteGrace is how long a connection whose Serve has not returned is
+// given to finish writing its closing frame after the daemon stops. Only a
+// connection blocked reading is closed by force, and a stopped daemon has
+// nothing left to wait for.
+const closingWriteGrace = time.Second
 
 // isDisconnect reports whether err is a client hanging up. Clients probe the
 // socket to see whether a daemon is live and then close, so this is the

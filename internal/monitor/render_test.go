@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -296,4 +297,52 @@ func TestFirstPollAckForAnIssueQuotesTheRoutedPollMode(t *testing.T) {
 	}
 	n := Render(u, prefs.DefaultPreferences(), time.Minute)
 	assert.Equal(t, "📡 Monitoring o/r#5 (webhook via broker-subscriber, safety check every 30m)", n.Message)
+}
+
+func TestRenderCarriesTheConnectionStateToTheConsumer(t *testing.T) {
+	// A reader decides whether its target reading is current from the
+	// notification, so the connection state has to survive rendering and
+	// reach the JSON line a consumer parses (issue #246). A degraded notice
+	// that dropped these fields would leave a consumer holding a merged pull
+	// request as open with no way to know it was stale.
+	u := backend.Update{
+		Target: backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7},
+		Event: Event{
+			Type:            EventDegraded,
+			DegradedSurface: "backend",
+			DegradedMessage: "daemon: connection lost (stream ended without an end-of-stream frame); reconnecting",
+			Connection:      backend.ConnectionLost,
+			ConnectionCause: backend.ConnectionBroken,
+			ConnectionSince: "2026-11-28T21:47:33Z",
+		},
+		At: time.Date(2026, 11, 28, 21, 47, 33, 0, time.UTC),
+	}
+	n := Render(u, prefs.DefaultPreferences(), time.Minute)
+
+	assert.Equal(t, backend.ConnectionLost, n.Connection)
+	assert.Equal(t, backend.ConnectionBroken, n.ConnectionCause)
+	assert.Equal(t, "2026-11-28T21:47:33Z", n.ConnectionSince)
+
+	raw, err := json.Marshal(n)
+	assert.NoError(t, err)
+	assert.Contains(t, string(raw), `"connection":"lost"`)
+	assert.Contains(t, string(raw), `"connection_cause":"broken"`)
+	assert.Contains(t, string(raw), `"connection_since":"2026-11-28T21:47:33Z"`)
+}
+
+func TestRenderCarriesTheReconnectedNotice(t *testing.T) {
+	u := backend.Update{
+		Target: backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7},
+		Event: Event{
+			Type:            EventDegraded,
+			Notice:          "✅ reconnected to daemon; resuming the watch from where it left off",
+			Connection:      backend.ConnectionRestored,
+			ConnectionCause: backend.ConnectionClosed,
+			ConnectionSince: "2026-11-28T21:47:33Z",
+		},
+		At: time.Date(2026, 11, 28, 21, 47, 40, 0, time.UTC),
+	}
+	n := Render(u, prefs.DefaultPreferences(), time.Minute)
+	assert.Equal(t, backend.ConnectionRestored, n.Connection)
+	assert.Equal(t, backend.ConnectionClosed, n.ConnectionCause, "the restored notice keeps the cause, so the gap can say how it ended")
 }
