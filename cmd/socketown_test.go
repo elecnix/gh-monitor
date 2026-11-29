@@ -41,6 +41,13 @@ func TestParseProcNetUnix(t *testing.T) {
 			path: "/run/user/1000/my sockets/daemon.sock",
 			want: []uint64{77},
 		},
+		"a path with a run of spaces": {
+			table: `Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 01 88 /run/user/1000/two  spaces.sock
+`,
+			path: "/run/user/1000/two  spaces.sock",
+			want: []uint64{88},
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			inodes, err := parseProcNetUnix(strings.NewReader(tc.table), tc.path)

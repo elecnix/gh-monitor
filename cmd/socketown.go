@@ -190,8 +190,11 @@ func parseProcNetUnix(r io.Reader, path string) ([]uint64, error) {
 		if first {
 			continue // the column header
 		}
-		f := strings.Fields(sc.Text())
-		// Num RefCount Protocol Flags Type St Inode [Path]
+		// Num RefCount Protocol Flags Type St Inode [Path], one space apart.
+		// SplitN rather than Fields: the path is the rest of the line, and
+		// Fields would collapse a run of spaces inside it, comparing a
+		// different path from the one the kernel recorded.
+		f := strings.SplitN(sc.Text(), " ", 8)
 		if len(f) < 8 {
 			continue
 		}
@@ -199,9 +202,9 @@ func parseProcNetUnix(r io.Reader, path string) ([]uint64, error) {
 		if err != nil || flags&soAcceptConn == 0 {
 			continue
 		}
-		// The path is the rest of the line: a socket path may contain spaces,
-		// and dropping it from the fields would have compared a prefix.
-		if strings.Join(f[7:], " ") != path {
+		// A socket path may contain spaces, including runs of them, so the
+		// eighth column is compared whole.
+		if f[7] != path {
 			continue
 		}
 		ino, err := strconv.ParseUint(f[6], 10, 64)
