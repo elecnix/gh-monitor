@@ -113,3 +113,19 @@ func TestGreenVerdict_NextReadReportsTheFailure(t *testing.T) {
 	assert.Contains(t, curr.failing, "test")
 	assert.False(t, judgeGreen(prev, curr).green, "a failing check never reads green")
 }
+
+func TestJudgeCI_OlderUnclassifiedRunDoesNotHoldANamePending(t *testing.T) {
+	// A superseded record with no conclusion cannot keep a name pending after
+	// its replacement passed. The newest attempt decides, exactly as
+	// runIsUnsettled lets a settled attempt outrank an abandoned live one.
+	older := CheckRun{Name: "test", Status: "COMPLETED", StartedAt: "2026-12-02T19:19:05Z", CompletedAt: "2026-12-02T19:24:16Z"}
+	newer := CheckRun{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS", StartedAt: "2026-12-02T19:30:00Z", CompletedAt: "2026-12-02T19:31:00Z"}
+	v := view([]CheckSuite{
+		checkSuite("GitHub Actions", "github-actions", "SUCCESS", older, newer),
+	}, nil)
+
+	got := JudgeCI(v, CIVerdictOptions{})
+
+	assert.Empty(t, got.Pending)
+	assert.Contains(t, got.Successful, "test")
+}

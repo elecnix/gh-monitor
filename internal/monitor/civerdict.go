@@ -586,7 +586,12 @@ func namePending(e *checkNameRuns) bool {
 		// The same guard covers a conclusion value added to GitHub's enum after
 		// this build: an unclassified value must hold the check out of green
 		// rather than vanish from every list.
-		if r := &e.Runs[i]; r.Status == "COMPLETED" && !conclusionSettles(r.Conclusion) {
+		//
+		// An attempt a later one provably replaced is not the check's state:
+		// a superseded record with no conclusion must not hold a name pending
+		// after its replacement passed. The newest-run rule is the same one
+		// runIsUnsettled applies to a live attempt (issues #209, #243, #244).
+		if r := &e.Runs[i]; r.Status == "COMPLETED" && !conclusionSettles(r.Conclusion) && !runSupersededByLaterAttempt(r, e.Runs) {
 			return true
 		}
 	}
@@ -594,6 +599,32 @@ func namePending(e *checkNameRuns) bool {
 		return true
 	}
 	return namesUnsettled(e.Runs)
+}
+
+// runSupersededByLaterAttempt reports whether another run of the same name
+// started after r, which makes r a superseded record rather than the check's
+// state. A run whose start time is missing or unparseable cannot prove its
+// replacement came later, so it keeps its claim; the conservative side is the
+// one that withholds a green rather than one that publishes a false one.
+func runSupersededByLaterAttempt(r *CheckRun, runs []CheckRun) bool {
+	started, err := time.Parse(time.RFC3339, r.StartedAt)
+	if err != nil {
+		return false
+	}
+	for i := range runs {
+		other := &runs[i]
+		if other == r {
+			continue
+		}
+		otherStarted, err := time.Parse(time.RFC3339, other.StartedAt)
+		if err != nil {
+			continue
+		}
+		if otherStarted.After(started) {
+			return true
+		}
+	}
+	return false
 }
 
 // conclusionSettles reports whether a check-run conclusion is one the verdict
