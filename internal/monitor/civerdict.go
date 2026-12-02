@@ -573,10 +573,37 @@ func checkRunName(suite *CheckSuite, run *CheckRun) string {
 // replacement run started 28 seconds later, and a watch that read in between
 // reported the cancellation as the check's verdict.
 func namePending(e *checkNameRuns) bool {
+	for i := range e.Runs {
+		// A terminal run whose conclusion is not one the verdict tables
+		// classify has not settled either. GitHub reports the run's status as
+		// COMPLETED a moment before its conclusion is published, and a read in
+		// that window carries the run (so it is in ObservedChecks and the
+		// missing-check guard has nothing to withhold) while the conclusion
+		// matches neither side. Measured on elecnix/bellwether#611 on
+		// 2026-12-02: eight checks passed, `test` had completed in the API's
+		// record with conclusion FAILURE at 19:24:16Z, the read at 19:24:24Z
+		// saw the run with no conclusion yet, and ci-all-green fired over it.
+		// The same guard covers a conclusion value added to GitHub's enum after
+		// this build: an unclassified value must hold the check out of green
+		// rather than vanish from every list.
+		if r := &e.Runs[i]; r.Status == "COMPLETED" && !conclusionSettles(r.Conclusion) {
+			return true
+		}
+	}
 	if _, ok := runVerdict(e.Runs); !ok && e.SuiteOpen {
 		return true
 	}
 	return namesUnsettled(e.Runs)
+}
+
+// conclusionSettles reports whether a check-run conclusion is one the verdict
+// tables classify. SUCCESS and its non-failing siblings settle a check as
+// passed; FAILURE, ERROR, TIMED_OUT and ACTION_REQUIRED settle it as failed;
+// SKIPPED, CANCELLED and STALE are non-verdicts that settle it as neither. Any
+// other value, including an empty conclusion while GitHub publishes it, means
+// the run has not reached a verdict this build can read.
+func conclusionSettles(c string) bool {
+	return isFailureConclusion(c) || nonVerdictConclusions[c] || successConclusions[c]
 }
 
 // namesUnsettled reports whether a name carries a run that can still produce a
