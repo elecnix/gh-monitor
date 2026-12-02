@@ -573,10 +573,68 @@ func checkRunName(suite *CheckSuite, run *CheckRun) string {
 // replacement run started 28 seconds later, and a watch that read in between
 // reported the cancellation as the check's verdict.
 func namePending(e *checkNameRuns) bool {
+	for i := range e.Runs {
+		// A terminal run whose conclusion is not one the verdict tables
+		// classify has not settled either. GitHub reports the run's status as
+		// COMPLETED a moment before its conclusion is published, and a read in
+		// that window carries the run (so it is in ObservedChecks and the
+		// missing-check guard has nothing to withhold) while the conclusion
+		// matches neither side. Measured on elecnix/bellwether#611 on
+		// 2026-12-02: eight checks passed, `test` had completed in the API's
+		// record with conclusion FAILURE at 19:24:16Z, the read at 19:24:24Z
+		// saw the run with no conclusion yet, and ci-all-green fired over it.
+		// The same guard covers a conclusion value added to GitHub's enum after
+		// this build: an unclassified value must hold the check out of green
+		// rather than vanish from every list.
+		//
+		// An attempt a later one provably replaced is not the check's state:
+		// a superseded record with no conclusion must not hold a name pending
+		// after its replacement passed. The newest-run rule is the same one
+		// runIsUnsettled applies to a live attempt (issues #209, #243, #244).
+		if r := &e.Runs[i]; r.Status == "COMPLETED" && !conclusionSettles(r.Conclusion) && !runSupersededByLaterAttempt(r, e.Runs) {
+			return true
+		}
+	}
 	if _, ok := runVerdict(e.Runs); !ok && e.SuiteOpen {
 		return true
 	}
 	return namesUnsettled(e.Runs)
+}
+
+// runSupersededByLaterAttempt reports whether another run of the same name
+// started after r, which makes r a superseded record rather than the check's
+// state. A run whose start time is missing or unparseable cannot prove its
+// replacement came later, so it keeps its claim; the conservative side is the
+// one that withholds a green rather than one that publishes a false one.
+func runSupersededByLaterAttempt(r *CheckRun, runs []CheckRun) bool {
+	started, err := time.Parse(time.RFC3339, r.StartedAt)
+	if err != nil {
+		return false
+	}
+	for i := range runs {
+		other := &runs[i]
+		if other == r {
+			continue
+		}
+		otherStarted, err := time.Parse(time.RFC3339, other.StartedAt)
+		if err != nil {
+			continue
+		}
+		if otherStarted.After(started) {
+			return true
+		}
+	}
+	return false
+}
+
+// conclusionSettles reports whether a check-run conclusion is one the verdict
+// tables classify. SUCCESS and its non-failing siblings settle a check as
+// passed; FAILURE, ERROR, TIMED_OUT and ACTION_REQUIRED settle it as failed;
+// SKIPPED, CANCELLED and STALE are non-verdicts that settle it as neither. Any
+// other value, including an empty conclusion while GitHub publishes it, means
+// the run has not reached a verdict this build can read.
+func conclusionSettles(c string) bool {
+	return isFailureConclusion(c) || nonVerdictConclusions[c] || successConclusions[c]
 }
 
 // namesUnsettled reports whether a name carries a run that can still produce a
