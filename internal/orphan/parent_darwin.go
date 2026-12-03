@@ -4,6 +4,9 @@ package orphan
 
 import (
 	"bytes"
+	"os/exec"
+	"strconv"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -23,4 +26,15 @@ func procParentOf(pid int) (int, string, bool) {
 		comm = comm[:end]
 	}
 	return int(kp.Eproc.Ppid), string(comm), true
+}
+
+// procArgsOf reads a process's full command line through ps. The args-aware
+// walk needs it to tell a one-shot `zsh -c` from an interactive shell.
+func procArgsOf(pid int) (string, bool) {
+	out, err := exec.Command("ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return "", false
+	}
+	args := strings.TrimSpace(string(out))
+	return args, args != ""
 }

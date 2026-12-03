@@ -24,6 +24,8 @@
 
 package orphan
 
+import "strings"
+
 // LauncherGone is what ResolveLauncher reports when the chain ends at init:
 // the process that asked for the watch has already exited.
 const LauncherGone = -1
@@ -92,6 +94,71 @@ func isInit(comm string) bool {
 	switch comm {
 	case "init", "systemd", "launchd":
 		return true
+	}
+	return false
+}
+
+// ArgsFunc reports a process's full command line, argv joined by spaces.
+type ArgsFunc func(pid int) (args string, ok bool)
+
+// ResolveLauncherArgs is ResolveLauncher with the command lines available, so
+// a shell that ran one command and exited is a wrapper like `gh` rather than
+// the launcher. It exists for the coding-agent shape: every Bash tool call
+// runs through a short-lived `zsh -c`, and a watch that call leaves in the
+// background must outlive it.
+func ResolveLauncherArgs(pid int, parentOf ParentFunc, argsOf ArgsFunc) int {
+	if parentOf == nil {
+		return 0
+	}
+	cur := pid
+	for hop := 0; hop < maxLauncherHops; hop++ {
+		ppid, _, ok := parentOf(cur)
+		if !ok || ppid <= 0 {
+			return 0
+		}
+		_, parentComm, pok := parentOf(ppid)
+		if ppid == initPID && (!pok || isInit(parentComm)) {
+			return LauncherGone
+		}
+		if !pok {
+			return ppid
+		}
+		if isWrapper(parentComm) {
+			cur = ppid
+			continue
+		}
+		if isShell(parentComm) && argsOf != nil {
+			if args, aok := argsOf(ppid); aok && oneShotShell(args) {
+				cur = ppid
+				continue
+			}
+		}
+		return ppid
+	}
+	return 0
+}
+
+// isShell reports whether comm names a command shell.
+func isShell(comm string) bool {
+	switch comm {
+	case "zsh", "bash", "sh", "dash", "ksh", "mksh":
+		return true
+	}
+	return false
+}
+
+// oneShotShell reports whether a shell was invoked to run one command, as
+// `zsh -c …` is. Such a shell exists only for that command: when it exits, it
+// is the command that ended, not the session that asked for it.
+func oneShotShell(args string) bool {
+	for _, field := range strings.Fields(args) {
+		if field == "-c" {
+			return true
+		}
+		if strings.HasPrefix(field, "-") && !strings.HasPrefix(field, "--") &&
+			strings.ContainsRune(field, 'c') && !strings.HasPrefix(field, "-s") {
+			return true
+		}
 	}
 	return false
 }

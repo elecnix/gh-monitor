@@ -7,6 +7,13 @@
 // still polling (issue #129). Thirty such orphans share one GitHub API budget
 // and starve the sessions that are still alive.
 //
+// A watch whose launcher was already gone when the guard started cannot be
+// tied to a session at all: every coding-agent tool call runs through a
+// shell that exits before the backgrounded child is scheduled, so the child
+// is adopted by init immediately. Such a watch is never ended by the guard;
+// a failed write to its consumer ends it instead. Only a watch with an
+// identified launcher can be stopped when that launcher exits.
+//
 // The visible signature of a launcher that exited is a changed parent pid:
 // the OS reassigns the child to a new parent (init, launchd, or the user
 // service manager) when the old parent exits. A goroutine polls the launcher
@@ -54,6 +61,9 @@ type Guard struct {
 	ppidFn func() int
 	// interval is the poll cadence.
 	interval time.Duration
+	// aliveFn reports whether a pid still runs. The poll consults it when the
+	// walk reports LauncherGone but the resolved launcher has not exited.
+	aliveFn func(int) bool
 	// resolvedFn reports whether the current pid came from the same source as
 	// the baseline: the walk, not the parent-pid fallback.
 	resolvedFn func() bool
@@ -87,10 +97,13 @@ func New(interval time.Duration, ppidFn func() int) *Guard {
 // of this process, or the immediate parent when the walk cannot be done.
 func Start(interval time.Duration) *Guard {
 	g := New(interval, LauncherPID)
+	g.aliveFn = processAlive
 	// Only a walk that still resolves yields a pid comparable to the baseline.
 	// A walk that has started failing yields the parent-pid fallback, which is a
 	// different question and must not be read as "my launcher exited".
-	g.resolvedFn = func() bool { return ResolveLauncher(os.Getpid(), procParentOf) > 0 }
+	g.resolvedFn = func() bool {
+		return ResolveLauncherArgs(os.Getpid(), procParentOf, procArgsOf) > 0
+	}
 	return g.Start()
 }
 
@@ -105,7 +118,7 @@ func Start(interval time.Duration) *Guard {
 // walk still resolves, so a transient unreadable /proc is silence rather than a
 // stop.
 func LauncherPID() int {
-	if pid := ResolveLauncher(os.Getpid(), procParentOf); pid > 0 || pid == LauncherGone {
+	if pid := ResolveLauncherArgs(os.Getpid(), procParentOf, procArgsOf); pid > 0 || pid == LauncherGone {
 		return pid
 	}
 	return os.Getppid()
@@ -144,9 +157,24 @@ func (g *Guard) Start() *Guard {
 					return
 				case <-ticker.C:
 					cur := g.ppidFn()
-					// Init adopted this process or its wrapper: the launcher is
-					// gone, and init never exits.
+					// Init adopted this process or its wrapper. That is the
+					// launcher's exit only when the launcher itself is gone: a
+					// short-lived wrapper shell exits while the session above it
+					// still runs, and the watch must outlive that shell.
 					if cur == LauncherGone {
+						alive := ppid > 0 && g.aliveFn != nil && g.aliveFn(ppid)
+						if alive {
+							continue
+						}
+						// A baseline of LauncherGone is a watch whose launcher
+						// exited before the guard started: the short-lived
+						// shell of a tool call that backgrounded it. No pid
+						// identifies its session, so the guard has nothing to
+						// watch and must not end it; a failed write ends the
+						// watch when its consumer is gone.
+						if ppid == LauncherGone {
+							continue
+						}
 						close(g.done)
 						return
 					}

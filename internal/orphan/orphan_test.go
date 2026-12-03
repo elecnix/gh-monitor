@@ -275,18 +275,18 @@ func TestResolveLauncherContainerEntrypointIsAlive(t *testing.T) {
 	}
 }
 
-// TestGuardFiresWhenTheLauncherIsGoneAtStart pins the orphan-at-start
-// contract: a guard whose baseline is LauncherGone has already lost its
-// launcher, so it fires on its first tick.
-func TestGuardFiresWhenTheLauncherIsGoneAtStart(t *testing.T) {
+// A watch whose launcher exited before the guard started cannot be tied to a
+// session: that is the shape of a tool call that backgrounded the watch and
+// returned, and ending it there is the exit-after-first-poll bug. The guard
+// must leave it running.
+func TestGuardDefersWhenTheLauncherIsGoneAtStart(t *testing.T) {
 	g := New(20*time.Millisecond, func() int { return LauncherGone }).Start()
 	defer g.Stop()
 	select {
 	case <-g.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("guard did not fire for a launcher that is already gone")
+		t.Fatal("guard fired on a watch whose launcher was already gone at start")
+	case <-time.After(100 * time.Millisecond):
 	}
-	assertEqual(t, "launcher gone", g.String())
 }
 
 // TestGuardDoesNotFireOnALivePidOne pins the container case end to end: a
@@ -318,5 +318,84 @@ func TestGuardFiresWhenReparentedToInit(t *testing.T) {
 	case <-g.Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("guard did not fire after init adopted the wrapper")
+	}
+}
+
+// A coding agent runs each Bash tool call through a short-lived `zsh -c`
+// shell. A watch that call leaves in the background must outlive the call:
+// the launcher is the agent session above that shell, not the shell.
+func TestResolveLauncherWalksPastOneShotShell(t *testing.T) {
+	chain := map[int]struct {
+		ppid int
+		comm string
+	}{
+		100: {90, "gh-monitor"},
+		90:  {80, "gh"},
+		80:  {70, "zsh"},
+		70:  {1, "claude"},
+	}
+	parentOf := func(pid int) (int, string, bool) {
+		e, ok := chain[pid]
+		return e.ppid, e.comm, ok
+	}
+	argsOf := func(pid int) (string, bool) {
+		if pid == 80 {
+			return "zsh -c source /tmp/snapshot && eval 'gh monitor --ref main'", true
+		}
+		return "", false
+	}
+	if got := ResolveLauncherArgs(100, parentOf, argsOf); got != 70 {
+		t.Fatalf("launcher = %d, want 70 (the agent above the one-shot shell)", got)
+	}
+}
+
+// An interactive shell is a launcher: closing that terminal must end the
+// watch, exactly as before.
+func TestResolveLauncherKeepsAnInteractiveShell(t *testing.T) {
+	chain := map[int]struct {
+		ppid int
+		comm string
+	}{
+		100: {90, "gh-monitor"},
+		90:  {80, "gh"},
+		80:  {70, "zsh"},
+		70:  {1, "claude"},
+	}
+	parentOf := func(pid int) (int, string, bool) {
+		e, ok := chain[pid]
+		return e.ppid, e.comm, ok
+	}
+	argsOf := func(pid int) (string, bool) { return "zsh", pid == 80 }
+	if got := ResolveLauncherArgs(100, parentOf, argsOf); got != 80 {
+		t.Fatalf("launcher = %d, want 80 (the interactive shell)", got)
+	}
+}
+
+// When the one-shot shell exits, the watch is reparented and the walk reports
+// LauncherGone. The guard must keep watching while the resolved launcher —
+// the agent session — still runs, and fire only when it is gone.
+func TestGuardWaitsForALiveLauncherAfterReparenting(t *testing.T) {
+	var tick atomic.Int32
+	launcherAlive := atomic.Bool{}
+	launcherAlive.Store(true)
+	g := New(10*time.Millisecond, func() int {
+		if tick.Add(1) == 1 {
+			return 70
+		}
+		return LauncherGone
+	})
+	g.aliveFn = func(pid int) bool { return pid == 70 && launcherAlive.Load() }
+	g.Start()
+	defer g.Stop()
+	select {
+	case <-g.Done():
+		t.Fatal("guard fired while the launcher (the agent session) still runs")
+	case <-time.After(80 * time.Millisecond):
+	}
+	launcherAlive.Store(false)
+	select {
+	case <-g.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("guard never fired after the launcher exited")
 	}
 }
