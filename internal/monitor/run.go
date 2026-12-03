@@ -695,6 +695,7 @@ func buildVarsRun(id resolver.Identity, status *RunStatus, ev Event, interval ti
 		"repo":        id.Repo,
 		"host":        host,
 		"intervalSec": strconv.Itoa(int(interval.Seconds())),
+		"pollMode":    pollMode(ev, interval),
 	}
 
 	if status != nil {

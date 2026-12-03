@@ -270,6 +270,18 @@ func TestFirstPollAckSubstitutesPollModeForEveryTargetKind(t *testing.T) {
 			},
 			want: "📡 Monitoring o/r#7 (polling every 60s)",
 		},
+		{
+			// A --run-id watch is the kind #200 missed: its ack read
+			// "📡 Monitoring o/r run #3035 ({pollMode})" on v1.33.2.
+			name: "run",
+			update: backend.Update{
+				Target: backend.Target{Kind: backend.KindRun, Owner: "o", Repo: "r", RunID: 3035},
+				Event:  Event{Type: EventFirstPoll},
+				Status: &RunStatus{RunID: 3035, RunNumber: 3035, Status: "in_progress", HTMLURL: "https://github.com/o/r/actions/runs/3035"},
+				At:     at,
+			},
+			want: "📡 Monitoring o/r run #3035 (polling every 60s)",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
