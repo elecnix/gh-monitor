@@ -34,3 +34,15 @@ func procParentOf(pid int) (int, string, bool) {
 	}
 	return 0, "", false
 }
+
+// procArgsOf reads a process's full command line from /proc, with the NUL
+// separators turned into spaces. The args-aware walk needs it to tell a
+// one-shot `zsh -c` from an interactive shell.
+func procArgsOf(pid int) (string, bool) {
+	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	args := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+	return args, args != ""
+}
