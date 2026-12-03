@@ -182,6 +182,16 @@ func (g *BudgetGuard) Spend(tier QueryTier) {
 	g.pacer.Spend(g.pacer.cfg.PollCost(tier))
 }
 
+// SpendPoints records points one poll spent beyond its tier's base cost, such
+// as the follow-up pages that read review threads older than the newest 25
+// (issue #252). They are this daemon's spend, not another consumer's.
+func (g *BudgetGuard) SpendPoints(points float64) {
+	if g == nil || points <= 0 {
+		return
+	}
+	g.pacer.Spend(points)
+}
+
 // PollCost estimates the points one poll at tier spends.
 func (g *BudgetGuard) PollCost(tier QueryTier) float64 {
 	if g == nil {

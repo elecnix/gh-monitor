@@ -156,26 +156,58 @@ const prCommentsFragment = `      comments(last: 25) {
         }
       }
 `
-const prThreadsFragment = `      reviewThreads(last: 25) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          comments(last: 25) {
-            nodes {
-              id
-              body
-              author { login }
-              createdAt
-              diffHunk
-              reactionGroups { content users { totalCount } }
-            }
+
+// threadNodeFragment is the per-thread shape shared by the snapshot query's
+// newest page and the follow-up that reads older pages, so a thread reads the
+// same whichever page it arrived on. Its fields sit two levels under
+// reviewThreads; see monitorPRTemplate.
+const threadNodeFragment = `        id
+        isResolved
+        isOutdated
+        path
+        line
+        comments(last: 25) {
+          nodes {
+            id
+            body
+            author { login }
+            createdAt
+            diffHunk
+            reactionGroups { content users { totalCount } }
           }
         }
+`
+
+// prThreadsFragment reads the newest page of review threads and says whether
+// older threads remain (issue #252). The connection has no server-side
+// isResolved filter, so "every unresolved thread" means paging the whole
+// connection, newest page first, and walking backwards while hasPreviousPage
+// is set with MonitorThreadsPage.
+const prThreadsFragment = `      reviewThreads(last: 25) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes {
+` + threadNodeFragment + `        }
       }
 `
+
+// monitorThreadsPageTemplate reads one older page of review threads, ending at
+// the $before cursor. A page of 99 threads of 25 comments each bills as one
+// GraphQL point on its own, so the follow-up costs one point per page read;
+// that is what ExtraGraphQLPoints reports and the pacer spends. The query
+// declares no variable it does not use: a declaration without a reference is
+// a GraphQL error.
+const monitorThreadsPageTemplate = `query MonitorThreadsPage($owner: String!, $repo: String!, $number: Int!, $before: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(last: 99, before: $before) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes {
+` + threadNodeFragment + `        }
+      }
+    }
+  }
+}`
+
 const prReviewsFragment = `      reviews(last: 100) {
         nodes { state author { login } submittedAt }
       }
@@ -265,6 +297,10 @@ const commitObjectFragment = `    object(oid: $oid) {
       }
     }
 `
+
+// MonitorThreadsPageQuery returns the query that reads one page of review
+// threads older than before.
+func MonitorThreadsPageQuery() string { return monitorThreadsPageTemplate }
 
 // MonitorRefQuery returns the ref snapshot query for the given tier.
 func MonitorRefQuery(tier QueryTier) string {

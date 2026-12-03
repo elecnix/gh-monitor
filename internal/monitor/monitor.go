@@ -191,6 +191,26 @@ type PullRequest struct {
 	ReviewThreads ThreadNodes  `json:"reviewThreads"`
 	Reviews       ReviewNodes  `json:"reviews"`
 	Commits       CommitNodes  `json:"commits"`
+
+	// threadPages is the number of follow-up queries the fetch spent reading
+	// review threads older than the newest 25. It is not part of the payload:
+	// it is what the read cost, and the pacer spends it (ExtraGraphQLPoints).
+	threadPages int
+}
+
+// RecordThreadPages records the follow-up queries a fetch spent reading
+// review threads older than the newest 25.
+func (pr *PullRequest) RecordThreadPages(pages int) { pr.threadPages += pages }
+
+// ExtraGraphQLPoints returns the GraphQL points a fetch of this pull request
+// spent beyond its tier's base poll cost. Each follow-up page of review
+// threads is one query that bills about one point, so the count of follow-up
+// pages is the extra cost (issue #252).
+func (pr *PullRequest) ExtraGraphQLPoints() float64 {
+	if pr == nil {
+		return 0
+	}
+	return float64(pr.threadPages)
 }
 
 type CommentNodes struct {
@@ -221,7 +241,8 @@ type ReactionGroup struct {
 }
 
 type ThreadNodes struct {
-	Nodes []ReviewThread `json:"nodes"`
+	PageInfo PageInfo       `json:"pageInfo"`
+	Nodes    []ReviewThread `json:"nodes"`
 }
 
 type ReviewThread struct {
@@ -469,6 +490,11 @@ func (s *Service) FetchWithTier(identity *resolver.Identity, number int, tier Qu
 	if pr == nil {
 		return nil, fmt.Errorf("pull request not found or not accessible")
 	}
+	if tier.HasReviews() {
+		if err := s.fillOlderThreads(identity, number, pr); err != nil {
+			return nil, err
+		}
+	}
 	if tier.HasAnnotations() {
 		key := fmt.Sprintf("pr:%s/%s#%d", identity.Owner, identity.Repo, number)
 		var suites []CheckSuite
@@ -484,6 +510,55 @@ func (s *Service) FetchWithTier(identity *resolver.Identity, number int, tier Qu
 		}
 	}
 	return &result, nil
+}
+
+// fillOlderThreads appends every review thread older than the newest page to
+// pr.ReviewThreads, newest page last, by paging the connection backwards from
+// the cursor the snapshot query returned (issue #252). The connection has no
+// server-side isResolved filter, so a bounded read would hide a reply on any
+// thread past the bound; each older page is its own query of about one point,
+// and ExtraGraphQLPoints reports how many were read.
+//
+// A page that reports more pages yet but no cursor to continue from would
+// loop forever, and a cursor that does not advance would read the same page
+// again: both are a failed read, not a shorter one. Failing the poll keeps
+// the previous snapshot, and the degradation ledger says the watch is blind;
+// dropping the unseen threads would let the diff read them as resolved.
+func (s *Service) fillOlderThreads(identity *resolver.Identity, number int, pr *PullRequest) error {
+	page := &pr.ReviewThreads
+	for page.PageInfo.HasPreviousPage {
+		before := page.PageInfo.StartCursor
+		if before == "" {
+			return fmt.Errorf("review threads: page reports older threads but names no cursor")
+		}
+		var resp struct {
+			Repository struct {
+				PullRequest *struct {
+					ReviewThreads ThreadNodes `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		err := s.API.GraphQL(MonitorThreadsPageQuery(), map[string]interface{}{
+			"owner":  identity.Owner,
+			"repo":   identity.Repo,
+			"number": number,
+			"before": before,
+		}, &resp)
+		if err != nil {
+			return fmt.Errorf("reading older review threads: %w", err)
+		}
+		if resp.Repository.PullRequest == nil {
+			return fmt.Errorf("review threads: pull request not found or not accessible")
+		}
+		older := &resp.Repository.PullRequest.ReviewThreads
+		if older.PageInfo.StartCursor == before {
+			return fmt.Errorf("review threads: cursor %q did not advance", before)
+		}
+		pr.RecordThreadPages(1)
+		pr.ReviewThreads.Nodes = append(older.Nodes, pr.ReviewThreads.Nodes...)
+		page = older
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
