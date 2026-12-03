@@ -86,10 +86,14 @@ type ReadinessPRNodes struct {
 	PageInfo   PageInfo      `json:"pageInfo"`
 }
 
-// PageInfo is the pagination cursor from a GraphQL connection.
+// PageInfo is the pagination cursor from a GraphQL connection. A connection
+// is read forwards (hasNextPage/endCursor) or backwards
+// (hasPreviousPage/startCursor); an unused direction reads as false and empty.
 type PageInfo struct {
-	HasNextPage bool   `json:"hasNextPage"`
-	EndCursor   string `json:"endCursor"`
+	HasNextPage     bool   `json:"hasNextPage"`
+	EndCursor       string `json:"endCursor"`
+	HasPreviousPage bool   `json:"hasPreviousPage"`
+	StartCursor     string `json:"startCursor"`
 }
 
 // ReadinessPR is a single open PR from the readiness query. It carries the

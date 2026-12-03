@@ -104,3 +104,33 @@ func TestDefaultPaceConfig_FullTierCostMatchesTheQuery(t *testing.T) {
 	assert.Contains(t, MonitorQuery(TierFull), "checkRuns(")
 	assert.NotContains(t, MonitorQuery(TierFull), "annotations(")
 }
+
+// TestBudgetGuard_SpendPointsStretchesThePace proves the follow-up pages that
+// read older review threads reach the pacer (issue #252). Each page is one
+// query measured at one GraphQL point (rateLimit(dryRun) against a live PR
+// with 99 threads of 25 comments answered cost 1). A poll that spent eight of
+// them must not have that spend read as another consumer's: the eight pages
+// are what turns an interval the base cadence allows into a stretch.
+func TestBudgetGuard_SpendPointsStretchesThePace(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	build := func() *BudgetGuard {
+		store := ghcli.NewRateLimitStore()
+		store.Observe("github.com", ghcli.GraphQLHeaders(1200, 5000, now.Add(time.Hour)), now)
+		g := NewBudgetGuard(nil, time.Minute)
+		g.UseObserved(store, "github.com")
+		return g
+	}
+	base := 30 * time.Second
+
+	spent := build()
+	spent.Spend(TierFull)
+	spent.SpendPoints(8)
+	dSpent, stretched := spent.Pace(now, base, 1, spent.PollCost(TierFull)+8)
+	assert.True(t, stretched, "nine points a poll out of 700 spare plan %v, longer than the %v base", dSpent, base)
+
+	unspent := build()
+	unspent.Spend(TierFull)
+	dUnspent, _ := unspent.Pace(now, base, 1, unspent.PollCost(TierFull))
+	assert.Equal(t, base, dUnspent, "one point a poll fits the base cadence")
+	assert.Greater(t, dSpent, dUnspent)
+}

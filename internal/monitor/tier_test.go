@@ -53,6 +53,7 @@ func TestMonitorQuery_Tiers(t *testing.T) {
 	}
 
 	assert.NotContains(t, full, "annotations", "TierFull asks for run ids only; counts and bodies come from REST and a follow-up")
+	assert.Contains(t, full, "pageInfo { hasPreviousPage startCursor }", "the newest page says whether older threads remain")
 
 	noAnns := MonitorQuery(TierNoAnnotations)
 	assert.NotContains(t, noAnns, "annotations", "TierNoAnnotations must shed annotations")
@@ -73,6 +74,24 @@ func TestMonitorQuery_Tiers(t *testing.T) {
 	assert.NotContains(t, status, "annotations", "TierStatus sheds annotations")
 	assert.Contains(t, status, "checkSuites(last: 50)", "TierStatus keeps checks")
 	assert.Contains(t, status, "mergeable", "TierStatus keeps PR status")
+}
+
+// TestMonitorThreadsPageQuery pins the follow-up that reads older review
+// threads (issue #252): the same per-thread shape as the snapshot query, a
+// page of 99 (100 nested requests bills as one point), and the backward
+// cursor. Every variable it declares is used, or GitHub rejects the query.
+func TestMonitorThreadsPageQuery(t *testing.T) {
+	q := MonitorThreadsPageQuery()
+	assert.Contains(t, q, "MonitorThreadsPage")
+	assert.Contains(t, q, "reviewThreads(last: 99, before: $before)")
+	assert.Contains(t, q, "pageInfo { hasPreviousPage startCursor }")
+	assert.Contains(t, q, "$before: String")
+	for _, field := range []string{"id", "isResolved", "isOutdated", "path", "line", "comments(last: 25)", "diffHunk", "reactionGroups"} {
+		assert.Contains(t, q, field, "a thread reads the same whichever page it arrived on")
+	}
+	// The snapshot query stays bounded: paging is the follow-up's job, and
+	// adding fields to the snapshot query would raise every poll's cost.
+	assert.NotContains(t, MonitorQuery(TierFull), "reviewThreads(last: 99")
 }
 
 func TestMonitorQuery_Tiers_WellFormed(t *testing.T) {
