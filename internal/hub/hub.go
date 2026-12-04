@@ -328,6 +328,14 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	if opts.Baseline != "" && !baselineObserved(key.kind, opts.Baseline) {
 		opts.Baseline = ""
 	}
+	// callerBaselineWon records that the subscription resumes from the
+	// watcher's own last known state. That state is newer than any snapshot
+	// this poller cached: the watch was served through another path in
+	// between, which is why the baseline exists. The cache must not be
+	// delivered to it, or the older snapshot is diffed against the newer
+	// baseline and a head the watcher already saw is reported again as new
+	// (Cite, PR #262). The next fetch is the first observation it needs.
+	callerBaselineWon := opts.Baseline != "" && baselineApplied(key.kind)
 
 	h.mu.Lock()
 	p := h.pollers[key]
@@ -387,7 +395,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		// reconnect must resume from.
 		raw, claimed := h.takeResume(opts.ResumeID)
 		switch {
-		case opts.Baseline != "" && baselineApplied(key.kind):
+		case callerBaselineWon:
 			// The caller's baseline is the watcher's last known state, and a
 			// watch served through another path (the covered sub-daemon) sees
 			// states this daemon's stash never did. Restoring the older stash
@@ -433,7 +441,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		default:
 		}
 	}
-	if p.latest != nil {
+	if p.latest != nil && !callerBaselineWon {
 		select {
 		case sub.snapshotCh <- p.latest:
 		default:

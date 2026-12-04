@@ -137,3 +137,39 @@ func TestARunWatchKeepsItsStashWhenItsConsumerIgnoresTheBaseline(t *testing.T) {
 	assert.NotContains(t, got, "first-poll",
 		"a resumed run watch resumes from its stash even though its consumer ignores WatchOptions.Baseline")
 }
+
+// TestACachedSnapshotDoesNotRaceAFresherBaseline pins the second half of the
+// handoff continuity contract: a watch rejoining a restored poller carries a
+// baseline newer than the poller's cached snapshot (the watch was served by
+// another path in between). Delivering the cache diffs older state against the
+// newer baseline and re-reports a head the watcher already saw as a new
+// commit. The next fetch is the first observation this subscription needs.
+func TestACachedSnapshotDoesNotRaceAFresherBaseline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	old, err := json.Marshal(prWithHead("old"))
+	require.NoError(t, err)
+	state := State{
+		Version: StateVersion,
+		Pollers: []PollerState{{
+			Identity: monitor.IdentityOf(testHubTarget()),
+			Latest:   old,
+		}},
+	}
+
+	h := New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return prWithHead("new"), nil
+	}, nil, 20*time.Millisecond, nil)
+	t.Cleanup(h.Stop)
+	require.NoError(t, h.RestoreState(state))
+
+	opts := testHubOpts()
+	opts.Baseline = statusWithHead(t, "new")
+	ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), opts)
+	t.Cleanup(cancelSub)
+
+	got := collect(ch, 300*time.Millisecond)
+	assert.NotContains(t, got, "new-commit",
+		"a cached snapshot older than the watcher's baseline is not a change")
+}
