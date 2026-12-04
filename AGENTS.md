@@ -202,8 +202,8 @@ The pieces, and what each owns:
 
 Contract tests live in `internal/hub/contract_test.go`: one PR episode (failing
 CI, green, conflict, comment and thread, a push, a merge) must produce the
-same updates in the same order whether broker wakes or Event Streams wakes run
-the fetches, with only `Update.Backend` differing. A new backend joins the chain
+same updates in the same order whether broker wakes, Event Streams wakes or the
+poll timer run the fetches, with only `Update.Backend` differing. A new backend joins the chain
 by adding a driver to those tests, not by writing its own idea of the first
 poll.
 

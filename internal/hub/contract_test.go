@@ -17,7 +17,10 @@ import (
 
 // The contract every wake path must honour: whatever woke the fetch — a timer
 // tick, a broker event, or an Event Streams event — the watch sees the same
-// updates in the same order, each stamped with the backend that woke it.
+// updates in the same order, each stamped with the backend that woke it. All
+// three paths run the same episode here: the timer is the one a test cannot
+// wake by hand, so it runs on a short interval and the episode waits on the
+// poller's own lastRefresh rather than on a wake it sent.
 // These scenarios are the ones --until watches fire on: ci-all-green,
 // new-failing-checks, conflict, new-unresolved-threads, new-general-comments,
 // new-commit, merged. The backends themselves are exercised end to end
@@ -74,7 +77,7 @@ var lifecycleAdvance = [][]backend.EventType{
 // and returns every update the watch delivered before the terminal one.
 // advance is the wake path: a broker wake, an Event Streams wake, or waiting
 // out the poll interval.
-func runLifecycle(t *testing.T, serving string, wake func(h *Hub, via string)) []backend.Update {
+func runLifecycle(t *testing.T, serving string, interval time.Duration, wake func(h *Hub, via string)) []backend.Update {
 	t.Helper()
 	states := lifecycleStates()
 	var n atomic.Int32
@@ -84,7 +87,7 @@ func runLifecycle(t *testing.T, serving string, wake func(h *Hub, via string)) [
 			i = len(states) - 1
 		}
 		return states[i], nil
-	}, nil, time.Hour, nil)
+	}, nil, interval, nil)
 	t.Cleanup(h.Stop)
 	// The daemon names the path serving each watch; the first poll carries
 	// it, and the wakes stamp the rest.
@@ -215,17 +218,20 @@ func onlyEventTypes(us []backend.Update) []string {
 }
 
 // TestBackendContract_EpisodeProducesTheSameSequenceOnEveryWakePath runs one
-// pull request episode twice — once woken by broker events, once by Event
-// Streams events — and requires the same updates in the same order. The only
-// permitted difference is the backend each update names.
+// pull request episode through all three wake paths — broker events, Event
+// Streams events, and the poll timer — and requires the same updates in the
+// same order. The only permitted difference is the backend each update names.
 func TestBackendContract_EpisodeProducesTheSameSequenceOnEveryWakePath(t *testing.T) {
-	broker := runLifecycle(t, backend.BackendBroker, func(h *Hub, _ string) {
+	polling := runLifecycle(t, backend.BackendPolling, 5*time.Millisecond, nil)
+	broker := runLifecycle(t, backend.BackendBroker, time.Hour, func(h *Hub, _ string) {
 		h.RefreshRepoVia(backend.BackendBroker, "o", "r")
 	})
-	streams := runLifecycle(t, backend.BackendEventStreams, func(h *Hub, _ string) {
+	streams := runLifecycle(t, backend.BackendEventStreams, time.Hour, func(h *Hub, _ string) {
 		require.NoError(t, h.RefreshVia(backend.BackendEventStreams, monitor.IdentityOf(testHubTarget())))
 	})
 
+	assert.Equal(t, onlyEventTypes(polling), onlyEventTypes(streams),
+		"the same episode must read the same whichever wake path served it")
 	assert.Equal(t, onlyEventTypes(broker), onlyEventTypes(streams),
 		"the same episode must read the same whichever wake path served it")
 	assert.Equal(t, []string{"first-poll", "new-failing-checks:build", "ci-all-green", "conflict",
@@ -247,20 +253,26 @@ func TestBackendContract_EpisodeProducesTheSameSequenceOnEveryWakePath(t *testin
 	for _, u := range streams[1:] {
 		assert.Equal(t, backend.BackendEventStreams, u.Backend, "an event-stream-woken fetch stamps its updates event-streams")
 	}
+	for _, u := range polling {
+		assert.Equal(t, backend.BackendPolling, u.Backend, "a timer fetch stamps its updates polling")
+	}
 }
 
 // TestBackendContract_FirstPollIsTheSameOnEveryWakePath pins the first-poll
 // semantics: one first-poll update, before any delta, whatever the backend —
 // it is what the watch's first line and its baseline come from.
 func TestBackendContract_FirstPollIsTheSameOnEveryWakePath(t *testing.T) {
-	broker := runLifecycle(t, backend.BackendBroker, func(h *Hub, _ string) {
+	polling := runLifecycle(t, backend.BackendPolling, 5*time.Millisecond, nil)
+	broker := runLifecycle(t, backend.BackendBroker, time.Hour, func(h *Hub, _ string) {
 		h.RefreshRepoVia(backend.BackendBroker, "o", "r")
 	})
-	streams := runLifecycle(t, backend.BackendEventStreams, func(h *Hub, _ string) {
+	streams := runLifecycle(t, backend.BackendEventStreams, time.Hour, func(h *Hub, _ string) {
 		require.NoError(t, h.RefreshVia(backend.BackendEventStreams, monitor.IdentityOf(testHubTarget())))
 	})
+	require.NotEmpty(t, polling)
 	require.NotEmpty(t, broker)
 	require.NotEmpty(t, streams)
+	assert.Equal(t, backend.EventFirstPoll, polling[0].Event.Type)
 	assert.Equal(t, backend.EventFirstPoll, broker[0].Event.Type)
 	assert.Equal(t, backend.EventFirstPoll, streams[0].Event.Type)
 	assert.Equal(t, 1, testrec.CountUpdates(broker, backend.EventFirstPoll))
