@@ -316,3 +316,37 @@ func TestWatchObserverSeesEveryPollerStartAndStop(t *testing.T) {
 	assert.Equal(t, "o", edges[0].id.Owner)
 	assert.Equal(t, 7, edges[0].id.Number)
 }
+
+// TestSecondWatcherJoinsOnTheServingPath pins the backlog handoff: a
+// subscriber that attaches to a running poller is given the last snapshot,
+// and that snapshot must name the path serving the watch rather than the path
+// that happened to run the last fetch. A watch joining an event-driven PR
+// that read "polling" would be told the wrong thing about its own wake path.
+func TestSecondWatcherJoinsOnTheServingPath(t *testing.T) {
+	h := New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return prFixture(nil), nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+	h.SetBackendNamer(func(backend.Target) string { return backend.BackendEventStreams })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch1, cancel1 := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
+	t.Cleanup(cancel1)
+	require.Eventually(t, func() bool { return len(collect(ch1, 10*time.Millisecond)) > 0 }, 5*time.Second, time.Millisecond)
+
+	ch2, cancel2 := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
+	t.Cleanup(cancel2)
+	var second []backend.Update
+	require.Eventually(t, func() bool {
+		select {
+		case u := <-ch2:
+			second = append(second, u)
+			return u.Event.Type == backend.EventFirstPoll
+		case <-time.After(10 * time.Millisecond):
+			return false
+		}
+	}, 5*time.Second, time.Millisecond)
+	assert.Equal(t, backend.BackendEventStreams, second[0].Backend,
+		"the backlog a second watcher joins must name the path serving the watch")
+}

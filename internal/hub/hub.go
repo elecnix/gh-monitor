@@ -477,6 +477,11 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		h.beforeAttach()
 	}
 
+	// The serving path names the backlog handed over below: it is the path
+	// the watch will be carried by, not necessarily the one that ran the last
+	// fetch. Resolved before the poller's lock so the two never nest.
+	servingVia := h.servingBackend(t)
+
 	// Use the poller's cached ruleset (fetched once on first run).
 	p.mu.Lock()
 	// Start at the poller's current tier. A poller restored from a handoff
@@ -500,7 +505,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	}
 	if p.latest != nil && !callerBaselineWon {
 		select {
-		case sub.snapshotCh <- snapshot{raw: p.latest, via: p.via}:
+		case sub.snapshotCh <- snapshot{raw: p.latest, via: servingVia}:
 		default:
 		}
 	}
