@@ -118,7 +118,11 @@ func judgeGreen(prev, curr *ciView) greenJudgement {
 		return j
 	}
 	switch {
-	case len(j.missing) > 0:
+	case len(j.missing) > 0 && !curr.truncated:
+		// On a complete read a vanished check is the rerun window #239
+		// guarded. On a truncated one it may simply have fallen out of the
+		// readable window, so the absence proves nothing and the verdict is
+		// reported unverified instead of withheld.
 		j.withheld = GreenWithheldMissing
 	case len(curr.successful) == 0:
 		j.withheld = GreenWithheldEmpty

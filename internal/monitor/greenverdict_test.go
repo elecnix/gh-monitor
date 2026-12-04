@@ -314,3 +314,32 @@ func TestGreenVerdict_AGreenWithoutTheReasonOverATruncatedStatusRendersUnverifie
 	assert.True(t, n.GreenUnverified)
 	assert.Contains(t, n.Message, "truncated")
 }
+
+// TestGreenVerdict_ATruncatedReadDoesNotWithholdOnAVanishedCheck: on a
+// truncated read a check an earlier read listed can vanish because it fell
+// out of the readable window, not because a rerun removed it. The missing gate
+// of #239 guarded the rerun window on a complete read; on a truncated one it
+// would withhold the verdict forever, the same silence the truncation fix
+// removed. The truncated read reports the green unverified, and a complete
+// read still withholds it.
+func TestGreenVerdict_ATruncatedReadDoesNotWithholdOnAVanishedCheck(t *testing.T) {
+	busy := func() *PullRequest {
+		pr := mkTruncatedGreenPR("head1")
+		suite := &pr.Commits.Nodes[0].Commit.CheckSuites.Nodes[0]
+		suite.CheckRuns = RunNodes{Nodes: []CheckRun{passed("build"), running("extra")}}
+		suite.Status, suite.Conclusion = "IN_PROGRESS", ""
+		return pr
+	}
+	polls := consumePolls(t, busy(), mkTruncatedGreenPR("head1"))
+	got := greenIn(polls[0])
+	require.NotNil(t, got, "a vanished check on a truncated read is not proof the check is still to come")
+	n := Render(*got, prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "truncated")
+
+	complete := consumePolls(t,
+		mkChecksPR("head1", passed("build"), running("extra")),
+		mkChecksPR("head1", passed("build")),
+	)
+	assert.Nil(t, greenIn(complete[0]), "a complete read still treats a vanished check as work in flight")
+}
