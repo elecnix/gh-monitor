@@ -99,3 +99,41 @@ func TestAHeadlessBaselineStartsAFreshFirstPoll(t *testing.T) {
 }
 
 var _ backend.Status = (*monitor.PRStatus)(nil)
+
+// TestARunWatchKeepsItsStashWhenItsConsumerIgnoresTheBaseline pins the kind
+// boundary Cite raised on PR #262: the run and repo diff engines are not
+// seeded from WatchOptions.Baseline, so a non-empty one there must not
+// displace the resume stash. The resumed run watch diffs against the stash
+// rather than starting with a first poll.
+func TestARunWatchKeepsItsStashWhenItsConsumerIgnoresTheBaseline(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	baseline, err := json.Marshal(runFixture("completed", "success"))
+	require.NoError(t, err)
+	state := State{
+		Version: StateVersion,
+		Resumes: []ResumeState{{
+			ResumeID: "run-watcher",
+			Target:   targetOf(backend.KindRun),
+			Options:  testHubOpts(),
+			Baseline: baseline,
+		}},
+	}
+
+	h := New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return runFixture("completed", "success"), nil
+	}, nil, 20*time.Millisecond, nil)
+	t.Cleanup(h.Stop)
+	require.NoError(t, h.RestoreState(state))
+
+	opts := testHubOpts()
+	opts.ResumeID = "run-watcher"
+	opts.Baseline = string(baseline) // a baseline this kind's consumer never applies
+	ch, cancelSub := h.Subscribe(ctx, targetOf(backend.KindRun), opts)
+	t.Cleanup(cancelSub)
+
+	got := collect(ch, 300*time.Millisecond)
+	assert.NotContains(t, got, "first-poll",
+		"a resumed run watch resumes from its stash even though its consumer ignores WatchOptions.Baseline")
+}

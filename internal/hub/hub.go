@@ -387,7 +387,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		// reconnect must resume from.
 		raw, claimed := h.takeResume(opts.ResumeID)
 		switch {
-		case opts.Baseline != "":
+		case opts.Baseline != "" && baselineApplied(key.kind):
 			// The caller's baseline is the watcher's last known state, and a
 			// watch served through another path (the covered sub-daemon) sees
 			// states this daemon's stash never did. Restoring the older stash
@@ -953,6 +953,19 @@ func newStatusForKind(kind backend.Kind) backend.Status {
 		return &monitor.RepoStatus{}
 	default:
 		return &monitor.PRStatus{}
+	}
+}
+
+// baselineApplied reports whether the consumer for kind is seeded from
+// WatchOptions.Baseline. The run and repo diff engines are not: their watches
+// carry no caller baseline today, so a non-empty one there must not displace
+// the resume stash either (Cite, PR #262).
+func baselineApplied(kind backend.Kind) bool {
+	switch kind {
+	case backend.KindRun, backend.KindRepo:
+		return false
+	default:
+		return true
 	}
 }
 
