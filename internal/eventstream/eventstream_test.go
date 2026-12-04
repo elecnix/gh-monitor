@@ -65,7 +65,7 @@ func TestReadSSEFrameDeliversAFinalLineWithoutNewline(t *testing.T) {
 type sseServer struct {
 	*httptest.Server
 	mu        sync.Mutex
-	requests  []string
+	requests  testrec.Recorder[string]
 	probeCode int
 	// streamFrames is written for one stream request, then the connection
 	// closes (as GitHub does when a stream ends).
@@ -85,7 +85,7 @@ func newSSEServer(t *testing.T) *sseServer {
 	s := &sseServer{probeCode: http.StatusOK}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		s.requests = append(s.requests, r.Method+" "+r.URL.Path)
+		s.requests.Add(r.Method + " " + r.URL.Path)
 		hold, code, frames := s.streamHold, s.streamCode, s.streamFrames
 		heartbeat := s.heartbeat
 		s.mu.Unlock()
@@ -144,11 +144,7 @@ func newSSEServer(t *testing.T) *sseServer {
 	return s
 }
 
-func (s *sseServer) seen() []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]string(nil), s.requests...)
-}
+func (s *sseServer) seen() []string { return s.requests.All() }
 
 func testClient(t *testing.T, s *sseServer) *Client {
 	t.Helper()
@@ -337,7 +333,9 @@ func TestVerdictRecordFlipsAndAnnounces(t *testing.T) {
 
 // fakeAPI is a scripted Event Streams API. Each Stream call plays the next
 // script entry; a script entry that is an error is returned from Subscribe
-// instead, which is how a test drives the subscribe failure branches.
+// instead, which is how a test drives the subscribe failure branches. An
+// empty script repeats its last entry, so a test can model a stream that
+// always ends the same way.
 type fakeAPI struct {
 	mu         sync.Mutex
 	probes     int
@@ -398,7 +396,9 @@ func (f *fakeAPI) Stream(ctx context.Context, _ string, onEvent func(Event)) (St
 		return StreamEnd{Outcome: OutcomeSubscriptionEnded}, nil
 	}
 	s := f.streams[0]
-	f.streams = f.streams[1:]
+	if len(f.streams) > 1 {
+		f.streams = f.streams[1:]
+	}
 	f.mu.Unlock()
 	// Every frame is spaced out, so each one lands after the open's grace
 	// window rather than inside it.
@@ -556,6 +556,39 @@ func TestManagerUnwatchDeletesTheSubscription(t *testing.T) {
 	testrec.Eventually(t, "the watcher must leave the table", func() bool { return m.WatchCount() == 0 })
 }
 
+// TestManagerDoesNotSpinOnAStreamThatEndsInstantly pins the resubscribe rule:
+// a stream that ends with subscription_ended is the documented lifecycle and
+// is reopened at once, but one that ends before it ever opened counts as a
+// failure and backs off. Without that, a pull request whose access is gone
+// subscribes, ends, and subscribes again in a hot loop, spending the account's
+// subscription calls for nothing.
+func TestManagerDoesNotSpinOnAStreamThatEndsInstantly(t *testing.T) {
+	api := &fakeAPI{streams: []fakeStream{{end: StreamEnd{Outcome: OutcomeSubscriptionEnded}}}}
+	m, _ := newTestManager(api)
+	m.Cooldown = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
+	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
+
+	// Wait for the verdict to resolve and the quick failures to cool the
+	// pull request down: a cooldown is only meaningful once the account is
+	// known to be enabled, since an unresolved verdict already reads as "no".
+	testrec.Eventually(t, "the pull request to be cooled down", func() bool {
+		status, _, _, _ := m.Verdict.Peek()
+		return status == StatusEnabled && !m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7})
+	})
+	api.mu.Lock()
+	subs := api.subs
+	api.mu.Unlock()
+	// Three failures put it on cooldown; the retries in between are bounded
+	// by the backoff, not by the number of loops a CPU can run.
+	if subs > 50 {
+		t.Fatalf("a stream that ends instantly was resubscribed %d times; the retries must back off", subs)
+	}
+}
+
 func TestManagerStopsWhenItsContextEnds(t *testing.T) {
 	hold := make(chan struct{})
 	api := &fakeAPI{streams: []fakeStream{{hold: hold, end: StreamEnd{Outcome: OutcomeDropped}}}}
@@ -568,4 +601,33 @@ func TestManagerStopsWhenItsContextEnds(t *testing.T) {
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	assert.Empty(t, api.deleted, "a shutdown must leave the subscription for the successor daemon to reuse")
+}
+
+// TestManagerLogsAServedDropImmediately pins the other half of the line
+// policy: a stream that served and then dropped is a real move off the path,
+// and the reader hears about it at once, not after three retries.
+func TestManagerLogsAServedDropImmediately(t *testing.T) {
+	hold := make(chan struct{})
+	api := &fakeAPI{streams: []fakeStream{{hold: hold, end: StreamEnd{Outcome: OutcomeDropped}}}}
+	m, logs := newTestManager(api)
+	m.Fallback = func(Ref) string { return "broker" }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
+	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
+	testrec.Eventually(t, "the stream to open", func() bool {
+		return m.Serving(Ref{Owner: "o", Repo: "r", Number: 7})
+	})
+	// Past the grace window, the stream counts as having served.
+	time.Sleep(80 * time.Millisecond)
+	close(hold)
+	testrec.Eventually(t, "the served drop to be announced", func() bool {
+		for _, l := range logs.All() {
+			if strings.Contains(l, "stopped serving o/r#7") {
+				return true
+			}
+		}
+		return false
+	})
 }

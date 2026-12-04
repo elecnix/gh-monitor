@@ -700,11 +700,13 @@ func (m *Manager) watch(ctx context.Context, s *prStream) {
 		// change that raced the read but produced its event a moment later
 		// is not read twice.
 		openAt = m.now()
-		backoff = m.minBackoff()
-		failures = 0
-		s.downNoted = false
-		if m.setServing(k, true) {
-			m.clearCooldown(k)
+		// Announce only when this stream starts an episode of serving: the
+		// first one, or one that follows a served stream. A reopen that
+		// belongs to a run of streams ending at once has not served anything
+		// yet, and saying so would turn one flapping pull request into a
+		// stream of alternating lines.
+		if m.setServing(k, true) && failures == 0 {
+			s.downNoted = false
 			m.announce(k)
 		}
 		if m.Wake != nil {
@@ -722,10 +724,24 @@ func (m *Manager) watch(ctx context.Context, s *prStream) {
 		if ctx.Err() != nil {
 			return
 		}
-		if end.Outcome == OutcomeSubscriptionEnded && end.Err == nil {
-			// The subscription expired or access was lost; the next pass
-			// creates a new one. No backoff: this is the documented
-			// lifecycle, not a failure.
+		// A stream that ends before it had a chance to serve anything is a
+		// failure however it ended: GitHub's expiry and access-loss answer
+		// (subscription_ended) is normally honoured by resubscribing at once,
+		// but a stream that never stayed open must back off, or a pull
+		// request whose access is gone resubscribes in a hot loop and spends
+		// the account's subscription calls for nothing.
+		served := m.now().Sub(openAt) >= m.grace()
+		if served {
+			backoff = m.minBackoff()
+			failures = 0
+		}
+		if served {
+			// A stream that stayed open is the proof the cooldown was
+			// waiting for; a quick end must not clear it, or the next open
+			// would erase the cooldown the previous failure just set.
+			m.clearCooldown(k)
+		}
+		if end.Outcome == OutcomeSubscriptionEnded && end.Err == nil && served {
 			m.setSubscription(s, "")
 			continue
 		}
@@ -734,11 +750,25 @@ func (m *Manager) watch(ctx context.Context, s *prStream) {
 			reason = end.Err.Error()
 		} else if end.Reason != "" {
 			reason = "the stream ended: " + end.Reason
+		} else if end.Outcome == OutcomeSubscriptionEnded {
+			reason = "the subscription ended as soon as it opened"
 		}
-		// A stream that broke or asked to be reopened: say once that
-		// something else serves the pull request now, then keep it up.
-		m.setServing(k, false)
-		m.noteFallback(s, reason)
+		// A stream that broke or asked to be reopened after serving: say once
+		// that something else serves the pull request now, then keep it up.
+		// One that ended before it could serve anything stays quiet until the
+		// failures add up: that is when the pull request really moves off this
+		// path, and one line per move is the promise.
+		if served {
+			m.setServing(k, false)
+			m.noteFallback(s, reason)
+		} else {
+			failures++
+			if failures >= m.failThreshold() {
+				m.setServing(k, false)
+				m.noteFallback(s, reason)
+				m.coolDown(k, m.now().Add(m.streamCooldown()))
+			}
+		}
 		if err != nil && m.classify(k, "stream", err).stop {
 			return
 		}
@@ -747,6 +777,16 @@ func (m *Manager) watch(ctx context.Context, s *prStream) {
 		}
 		backoff = nextBackoff(backoff, m.maxBackoff())
 	}
+}
+
+// streamCooldown is how long a pull request whose streams keep ending at once
+// stays off the hub path. Cooldown is the operator-facing knob for both this
+// and the subscribe failures.
+func (m *Manager) streamCooldown() time.Duration {
+	if m.Cooldown > 0 {
+		return m.Cooldown
+	}
+	return 5 * time.Minute
 }
 
 // setSubscription records which subscription the watcher holds, so Unwatch
