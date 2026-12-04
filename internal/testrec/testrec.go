@@ -47,7 +47,9 @@ func (r *Recorder[T]) Len() int {
 // New returns a recorder and the callback that feeds it.
 //
 // The callback takes the arguments the watched callback takes and turns
-// them into an observation with build. A test hands the callback straight
+// them into an observation with build. Five arguments is what the widest
+// watched callback needs: a hub fetch observer gets the target, the tier,
+// whether the read changed anything, the backend that woke it, and when. A test hands the callback straight
 // to the thing it watches, so it never writes a one-line wrapper of its
 // own — and two tests that watch different callbacks do not write the
 // same wrapper twice.
@@ -55,5 +57,15 @@ func New[T any, A, B, C, D any](build func(A, B, C, D) T) (*Recorder[T], func(A,
 	r := &Recorder[T]{}
 	return r, func(a A, b B, c C, d D) {
 		r.Add(build(a, b, c, d))
+	}
+}
+
+// New5 is New for a watched callback that takes five arguments: a hub fetch
+// observer gets the target, the tier, whether the read changed anything, the
+// backend that woke it, and when.
+func New5[T any, A, B, C, D, E any](build func(A, B, C, D, E) T) (*Recorder[T], func(A, B, C, D, E)) {
+	r := &Recorder[T]{}
+	return r, func(a A, b B, c C, d D, e E) {
+		r.Add(build(a, b, c, d, e))
 	}
 }

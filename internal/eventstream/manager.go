@@ -498,13 +498,6 @@ func (m *Manager) failThreshold() int {
 	return 3
 }
 
-func (m *Manager) cooldown() time.Duration {
-	if m.Cooldown > 0 {
-		return m.Cooldown
-	}
-	return 5 * time.Minute
-}
-
 func (m *Manager) notFoundCooldown() time.Duration {
 	if m.NotFoundCooldown > 0 {
 		return m.NotFoundCooldown

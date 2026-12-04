@@ -227,13 +227,13 @@ func (h *Hub) SetWatchObserver(fn WatchObserver) {
 
 // FetchObserver is notified after every fetch the hub performs (issue #122).
 //
-// It reports the target that was read, the tier it was read at, and whether
-// the read changed anything. The observer runs on the poller's goroutine, so
+// It reports the target that was read, the tier it was read at, whether the
+// read changed anything, and the backend whose wake made the fetch run. The observer runs on the poller's goroutine, so
 // an implementation must not block: the daemon's writes to the event log are
 // a single append under a lock, and a slow disk slows the poller down.
 //
 // An observer must be safe for concurrent use: several pollers fetch at once.
-type FetchObserver func(target backend.Target, tier monitor.QueryTier, changed bool, at time.Time)
+type FetchObserver func(target backend.Target, tier monitor.QueryTier, changed bool, backendName string, at time.Time)
 
 // WithFetchObserver installs the observer notified after every fetch. Pass
 // nil to remove it.
@@ -715,14 +715,15 @@ func (h *Hub) Once(ctx context.Context, t backend.Target, opts backend.WatchOpti
 		h.mu.Lock()
 		onFetch := h.onFetch
 		h.mu.Unlock()
+		servingVia := h.servingBackend(t)
 		if onFetch != nil {
-			onFetch(monitor.TargetOf(identity), fetchTier, true, time.Now())
+			onFetch(monitor.TargetOf(identity), fetchTier, true, servingVia, time.Now())
 		}
 
 		distill := traits.distill(t, opts)
 		handle := traits.consumer(h, ro, opts)
 		cursorOf := traits.cursorOf
-		via := h.servingBackend(t)
+		via := servingVia
 		emit := func(u backend.Update) {
 			if cursorOf != nil {
 				u.Cursor = cursorOf(raw)
@@ -2055,7 +2056,10 @@ func (p *poller) deliver(curr any, tier monitor.QueryTier) {
 	fn := p.hub.onFetch
 	p.hub.mu.Unlock()
 	if fn != nil {
-		fn(monitor.TargetOf(p.identity), tier, changed, p.degradation.lastSuccess())
+		p.mu.Lock()
+		backendName := p.via
+		p.mu.Unlock()
+		fn(monitor.TargetOf(p.identity), tier, changed, backendName, p.degradation.lastSuccess())
 	}
 }
 

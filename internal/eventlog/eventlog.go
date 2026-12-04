@@ -146,6 +146,11 @@ type FetchRecord struct {
 	// Changed reports whether the read found anything different from the
 	// previous observation of this target.
 	Changed bool `json:"changed"`
+	// Backend names the wake path that made the fetch run: "event-streams",
+	// "broker", or "polling". It is why the read happened now, not on the
+	// next tick, and it is the field that says whether a wake path is
+	// actually carrying a watch or the timer is doing all the work.
+	Backend string `json:"backend,omitempty"`
 	// At is when the read happened.
 	At time.Time `json:"at"`
 }
@@ -156,12 +161,13 @@ type FetchRecord struct {
 //
 // The record's kind is set here, so a record cannot be written under the
 // wrong kind.
-func NewFetchRecord(target backend.Target, tier string, changed bool, at time.Time) FetchRecord {
+func NewFetchRecord(target backend.Target, tier string, changed bool, backendName string, at time.Time) FetchRecord {
 	return FetchRecord{
 		Kind:    KindHubFetch,
 		Target:  target,
 		Tier:    tier,
 		Changed: changed,
+		Backend: backendName,
 		At:      at,
 	}
 }
@@ -299,6 +305,18 @@ func (w *Writer) rotateLocked(day string) error {
 	return nil
 }
 
+// dayBefore is the calendar day n days before t, at midnight in t's own
+// location: the file names are written with the local date, so the boundary
+// must be a local midnight or a timezone east of UTC shifts it by a day. The
+// first step lands on midnight, where AddDate has no daylight-saving hour to
+// lose, and it takes n days at once so no intermediate month re-dates the
+// result.
+func (w *Writer) dayBefore(t time.Time, n int) time.Time {
+	year, month, day := t.Date()
+	midnight := time.Date(year, month, day, 0, 0, 0, 0, t.Location())
+	return midnight.AddDate(0, 0, -n)
+}
+
 // prune removes events-*.jsonl files older than keepDays. Caller holds no
 // lock requirements; prune only runs under w.mu via rotateLocked/New.
 func (w *Writer) prune() error {
@@ -309,18 +327,27 @@ func (w *Writer) prune() error {
 	if err != nil {
 		return fmt.Errorf("read log dir: %w", err)
 	}
-	cutoff := now().AddDate(0, 0, -(w.keepDays - 1)) // keep exactly keepDays: today and the keepDays-1 days before it
+	// keepDays counts today, so a window of 1 keeps today's file and nothing
+	// older. The boundary is the OLDEST day the window keeps, and a file is
+	// stale only when its day is strictly before it: comparing against
+	// today-minus-keepDays instead pruned the file rotateLocked had just
+	// created whenever the window was one day, so the log silently wrote
+	// nothing.
+	oldestKept := w.dayBefore(now(), w.keepDays-1)
 	var stale []string
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, fileNamePrefix) || !strings.HasSuffix(name, fileExt) {
 			continue
 		}
-		day, err := time.Parse(dayFormat, strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt))
+		// In the writer's own location: time.Parse yields a UTC midnight,
+		// and west of UTC that instant is before the local midnight of the
+		// same date, so every file would read as a day older than it is.
+		day, err := time.ParseInLocation(dayFormat, strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt), now().Location())
 		if err != nil {
 			continue // not one of ours; leave it alone
 		}
-		if day.Before(cutoff) {
+		if day.Before(oldestKept) {
 			stale = append(stale, filepath.Join(w.dir, name))
 		}
 	}

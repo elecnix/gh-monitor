@@ -185,24 +185,6 @@ func runLifecycle(t *testing.T, serving string, wake func(h *Hub, via string)) [
 	return append([]backend.Update(nil), seen...)
 }
 
-func hasEvents(us []backend.Update, want []backend.EventType) bool {
-	for _, ty := range want {
-		if !hasEvent(us, ty) {
-			return false
-		}
-	}
-	return true
-}
-
-func hasEvent(us []backend.Update, ty backend.EventType) bool {
-	for _, u := range us {
-		if u.Event.Type == ty {
-			return true
-		}
-	}
-	return false
-}
-
 // typesAndChecks projects an update sequence onto what the contract is about:
 // the event kinds and the check names they name. Timestamps, backends and
 // statuses are left out, because they are legitimately different per path.

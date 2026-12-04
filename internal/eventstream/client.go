@@ -371,7 +371,6 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 		case "github.stream.end":
 			var end streamEnd
 			_ = json.Unmarshal([]byte(frame.Data), &end)
-			outcome := OutcomeReconnect
 			reason := end.Reason
 			if end.Data.Outcome != "" {
 				if end.Outcome == "" {
@@ -381,16 +380,12 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 					reason = end.Data.Reason
 				}
 			}
-			switch end.Outcome {
-			case "subscription_ended":
+			// Anything but the documented end is a reconnect: this preview
+			// may grow outcomes later, and reading the stream again is the
+			// safe answer to an instruction this package cannot read.
+			outcome := OutcomeReconnect
+			if end.Outcome == "subscription_ended" {
 				outcome = OutcomeSubscriptionEnded
-			case "reconnect":
-				outcome = OutcomeReconnect
-			default:
-				// An outcome this preview grows later: reconnecting reads
-				// the stream again, which is the safe answer for an
-				// unreadable instruction.
-				outcome = OutcomeReconnect
 			}
 			return StreamEnd{Outcome: outcome, Reason: reason}, nil
 		default:

@@ -89,6 +89,23 @@ func TestLogRotatesDailyByFilename(t *testing.T) {
 	assert.Contains(t, string(d2), "day2")
 }
 
+// TestRetentionOfOneDayKeepsTodaysFile pins the boundary the window is easiest
+// to get wrong at: a one-day window keeps today's file, and the write that
+// creates it must not be followed by a prune that deletes it.
+func TestRetentionOfOneDayKeepsTodaysFile(t *testing.T) {
+	dir := t.TempDir()
+	setDay(t, "2026-08-21")
+	w, err := New(dir, 1)
+	require.NoError(t, err)
+	require.NoError(t, w.Log(sampleEvent{ID: "1", Pr: "o/r#1", At: "t1"}))
+	require.NoError(t, w.Close())
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "a one-day window must keep today's file")
+	assert.Equal(t, "events-2026-08-21.jsonl", entries[0].Name())
+}
+
 func TestRetentionDeletesFilesOlderThanKeepDays(t *testing.T) {
 	dir := t.TempDir()
 	setDay(t, "2026-08-31")

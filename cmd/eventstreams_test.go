@@ -3,6 +3,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/elecnix/gh-monitor/backend"
+	"github.com/elecnix/gh-monitor/internal/eventlog"
 	"github.com/elecnix/gh-monitor/internal/eventstream"
 	"github.com/elecnix/gh-monitor/internal/hub"
 	"github.com/elecnix/gh-monitor/internal/monitor"
@@ -162,4 +164,69 @@ func TestEventStreamsOffDisablesTheBackend(t *testing.T) {
 	if m := startEventStreams(context.Background(), root, h, nil); m != nil {
 		t.Fatal("GH_MONITOR_EVENT_STREAMS=off must disable the event streams backend")
 	}
+}
+
+// TestEventStreamsSwitchIsRecordedInTheEventLog pins the record behind the
+// one line a watch prints: a daemon started detached has /dev/null for its
+// stderr, so without this record the move from event streams to a lower
+// backend exists nowhere a reader can find it.
+func TestEventStreamsSwitchIsRecordedInTheEventLog(t *testing.T) {
+	logDir := t.TempDir()
+	w, err := eventlog.New(logDir, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return &monitor.PullRequest{State: "OPEN"}, nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	api := &refusingEventAPI{}
+	m := newEventStreamsManager(eventstream.ModeAuto, api, h, w)
+	m.Verdict.Record(eventstream.StatusEnabled, "")
+	m.Log = func(string) {}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	wireEventStreams(ctx, m, h)
+
+	target := backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7, Host: "github.com"}
+	_, cancelSub := h.SubscribePR(ctx, target, backend.WatchOptions{})
+	t.Cleanup(cancelSub)
+
+	// The record is written synchronously behind the switch line, so once the
+	// line exists the file does too; the wait covers the write's visibility.
+	var rec logRecord
+	eventuallyTest(t, "the backend switch to be recorded", func() bool {
+		for _, r := range recordsOfKind(readLogRecords(t, logDir), eventlog.KindBackendSwitch) {
+			if r["from"] == "event-streams" && r["to"] == "polling" {
+				rec = r
+				return true
+			}
+		}
+		return false
+	})
+	if rec["target"].(map[string]any)["owner"] != "o" || rec["target"].(map[string]any)["number"] != float64(7) {
+		t.Fatalf("the switch record must name the pull request it moved; got %v", rec["target"])
+	}
+	if reason, _ := rec["reason"].(string); reason == "" {
+		t.Fatal("the switch record must say why the watch moved")
+	}
+}
+
+// refusingEventAPI has the preview enabled but refuses every subscription, so
+// the manager falls back to polling at once.
+type refusingEventAPI struct{}
+
+func (r *refusingEventAPI) Probe(context.Context) error { return nil }
+
+func (r *refusingEventAPI) Subscribe(context.Context, string, string, int) (eventstream.Subscription, error) {
+	return eventstream.Subscription{}, errors.New("subscription refused")
+}
+
+func (r *refusingEventAPI) Delete(context.Context, string) error { return nil }
+
+func (r *refusingEventAPI) Stream(context.Context, string, func(eventstream.Event)) (eventstream.StreamEnd, error) {
+	return eventstream.StreamEnd{}, nil
 }

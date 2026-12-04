@@ -578,8 +578,8 @@ func (s *eventLogSink) log(record any) {
 
 // logFetch records one hub fetch: the target, the tier the read ran at, and
 // whether it changed anything.
-func (s *eventLogSink) logFetch(target backend.Target, tier string, changed bool, at time.Time) {
-	s.log(eventlog.NewFetchRecord(target, tier, changed, at))
+func (s *eventLogSink) logFetch(target backend.Target, tier string, changed bool, backendName string, at time.Time) {
+	s.log(eventlog.NewFetchRecord(target, tier, changed, backendName, at))
 }
 
 // logFailover records one watch that fell back from a sub-daemon to the
@@ -597,8 +597,8 @@ func daemonFetchObserver(w *eventlog.Writer) hub.FetchObserver {
 	if sink == nil {
 		return nil
 	}
-	return func(target backend.Target, tier monitor.QueryTier, changed bool, at time.Time) {
-		sink.logFetch(target, tier.String(), changed, at)
+	return func(target backend.Target, tier monitor.QueryTier, changed bool, backendName string, at time.Time) {
+		sink.logFetch(target, tier.String(), changed, backendName, at)
 	}
 }
 

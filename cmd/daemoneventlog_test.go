@@ -179,6 +179,7 @@ done:
 	assert.Equal(t, float64(7), fr["target"].(map[string]any)["number"], "the fetch names the target's number")
 	assert.NotEmpty(t, fr["tier"], "the fetch names the tier it ran at")
 	assert.Contains(t, fr, "changed", "the fetch says whether it changed anything")
+	assert.Equal(t, "polling", fr["backend"], "the fetch names the wake path that made it run")
 	assert.NotEmpty(t, fr["at"], "the fetch says when it happened")
 
 	// (3) The failover from the sub-daemon to the hub is recorded.
