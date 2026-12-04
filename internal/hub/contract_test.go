@@ -10,6 +10,7 @@ import (
 	"github.com/elecnix/gh-monitor/backend"
 	"github.com/elecnix/gh-monitor/internal/monitor"
 	"github.com/elecnix/gh-monitor/internal/resolver"
+	"github.com/elecnix/gh-monitor/internal/testrec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -121,7 +122,7 @@ func runLifecycle(t *testing.T, serving string, wake func(h *Hub, via string)) [
 	reached := func() bool {
 		cur := snapshot()
 		for ty, n := range wanted {
-			if countType(cur, ty) < n {
+			if testrec.CountUpdates(cur, ty) < n {
 				return false
 			}
 		}
@@ -262,20 +263,10 @@ func TestBackendContract_FirstPollIsTheSameOnEveryWakePath(t *testing.T) {
 	require.NotEmpty(t, streams)
 	assert.Equal(t, backend.EventFirstPoll, broker[0].Event.Type)
 	assert.Equal(t, backend.EventFirstPoll, streams[0].Event.Type)
-	assert.Equal(t, 1, countType(broker, backend.EventFirstPoll))
-	assert.Equal(t, 1, countType(streams, backend.EventFirstPoll))
+	assert.Equal(t, 1, testrec.CountUpdates(broker, backend.EventFirstPoll))
+	assert.Equal(t, 1, testrec.CountUpdates(streams, backend.EventFirstPoll))
 	assert.Equal(t, broker[0].Event.PollMode, streams[0].Event.PollMode,
 		"the first-poll text must not depend on the wake path")
-}
-
-func countType(us []backend.Update, ty backend.EventType) int {
-	n := 0
-	for _, u := range us {
-		if u.Event.Type == ty {
-			n++
-		}
-	}
-	return n
 }
 
 // TestWatchObserverSeesEveryPollerStartAndStop pins the edge a per-target

@@ -8,6 +8,7 @@ import (
 
 	"github.com/elecnix/gh-monitor/backend"
 	"github.com/elecnix/gh-monitor/backend/remote"
+	"github.com/elecnix/gh-monitor/internal/testrec"
 )
 
 // flipPref is a controllable Preference: it answers with whatever flip sets,
@@ -69,7 +70,7 @@ func TestPreferenceSendsAKindRoutedWatchToTheHub(t *testing.T) {
 		for range ch {
 		}
 	}()
-	eventually(t, "the sub-daemon serves the watch by kind", func() bool { return sub.watchCalls() == 1 })
+	testrec.Eventually(t, "the sub-daemon serves the watch by kind", func() bool { return sub.watchCalls() == 1 })
 
 	// A second watch, now that the hub outranks the sub-daemon, must go to
 	// the hub and never reach the sub-daemon.
@@ -82,7 +83,7 @@ func TestPreferenceSendsAKindRoutedWatchToTheHub(t *testing.T) {
 		for range ch2 {
 		}
 	}()
-	eventually(t, "the hub serves the second watch", func() bool {
+	testrec.Eventually(t, "the hub serves the second watch", func() bool {
 		_, cont, _ := hub.counts()
 		return cont == 1
 	})
@@ -106,7 +107,7 @@ func TestPreferenceMovesACoveredWatchBetweenHubAndSubdaemon(t *testing.T) {
 	_, seen := rig.watch(t, ctx)
 
 	// Preferred: the hub serves it, even though the repository is covered.
-	eventually(t, "the hub serves the covered watch while preferred", func() bool {
+	testrec.Eventually(t, "the hub serves the covered watch while preferred", func() bool {
 		_, cont, active := rig.hub.counts()
 		return cont >= 1 && active == 1
 	})
@@ -116,17 +117,17 @@ func TestPreferenceMovesACoveredWatchBetweenHubAndSubdaemon(t *testing.T) {
 
 	// The higher path stops working: the watch moves to the sub-daemon.
 	pref.flip(false)
-	eventually(t, "the sub-daemon takes the watch over", func() bool {
+	testrec.Eventually(t, "the sub-daemon takes the watch over", func() bool {
 		return rig.sub.watchCalls() >= 1
 	})
-	eventually(t, "the hub stops serving it", func() bool {
+	testrec.Eventually(t, "the hub stops serving it", func() bool {
 		_, _, active := rig.hub.counts()
 		return active == 0
 	})
 
 	// And recovers: back to the hub.
 	pref.flip(true)
-	eventually(t, "the hub takes the watch back", func() bool {
+	testrec.Eventually(t, "the hub takes the watch back", func() bool {
 		_, _, active := rig.hub.counts()
 		return active == 1
 	})

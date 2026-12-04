@@ -10,7 +10,42 @@
 // without an import cycle, the same reason internal/mux/muxtest exists.
 package testrec
 
-import "sync"
+import (
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/elecnix/gh-monitor/backend"
+)
+
+// Eventually polls cond until it holds, failing the test after a generous
+// timeout. It is the one wait several test suites need — a watcher's
+// transitions are asynchronous by design — so it lives here rather than being
+// copied into each suite's own file.
+func Eventually(t testing.TB, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", what)
+}
+
+// CountUpdates counts the updates of one event type. The contract and routing
+// tests both ask "how many times did this event arrive?", and one counting
+// rule keeps their answers comparable.
+func CountUpdates(us []backend.Update, ty backend.EventType) int {
+	n := 0
+	for _, u := range us {
+		if u.Event.Type == ty {
+			n++
+		}
+	}
+	return n
+}
 
 // Recorder collects observations in the order they arrive. It is safe for
 // concurrent use: several pollers or several watches report at once.

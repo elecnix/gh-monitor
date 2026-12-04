@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/elecnix/gh-monitor/internal/testrec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -360,51 +361,16 @@ func (f *fakeAPI) Stream(ctx context.Context, _ string, onEvent func(Event)) (St
 	return s.end, s.err
 }
 
-// eventually polls cond until it holds, failing the test after a generous
-// timeout. The manager's transitions are asynchronous by design.
-func eventually(t *testing.T, msg string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatal(msg)
-}
-
-// logRecorder collects the manager's log lines for assertions, safely: the
-// manager logs from its watcher goroutines while the test reads.
-type logRecorder struct {
-	mu   sync.Mutex
-	msgs []string
-}
-
-func (r *logRecorder) add(msg string) {
-	r.mu.Lock()
-	r.msgs = append(r.msgs, msg)
-	r.mu.Unlock()
-}
-
-func (r *logRecorder) all() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return append([]string(nil), r.msgs...)
-}
-
-func newTestManager(api API) (*Manager, *logRecorder) {
+func newTestManager(api API) (*Manager, *testrec.Recorder[string]) {
 	m := NewManager()
 	m.Client = api
 	m.RetryMin = time.Millisecond
 	m.RetryMax = 5 * time.Millisecond
 	m.GraceAfterOpen = 50 * time.Millisecond
-	logs := &logRecorder{}
-	m.Log = logs.add
+	logs := &testrec.Recorder[string]{}
+	m.Log = logs.Add
 	return m, logs
 }
-
-func readLogs(logs *logRecorder) []string { return logs.all() }
 
 func TestManagerWakesTheHubOnOpenAndOnEveryEvent(t *testing.T) {
 	hold := make(chan struct{})
@@ -425,7 +391,7 @@ func TestManagerWakesTheHubOnOpenAndOnEveryEvent(t *testing.T) {
 	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
 
 	// One wake for the catch-up fetch, one per event after the grace period.
-	eventually(t, "the catch-up fetch and both events must wake the hub", func() bool {
+	testrec.Eventually(t, "the catch-up fetch and both events must wake the hub", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return wakes == 3
@@ -449,8 +415,8 @@ func TestManagerFallsBackAndSaysWhichBackendTakesOver(t *testing.T) {
 	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
 	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
 
-	eventually(t, "a dropped stream must log one line naming the backend that now serves the watch", func() bool {
-		for _, l := range readLogs(logs) {
+	testrec.Eventually(t, "a dropped stream must log one line naming the backend that now serves the watch", func() bool {
+		for _, l := range logs.All() {
 			if strings.Contains(l, "event streams stopped serving o/r#7") && strings.Contains(l, "broker now serves it") {
 				return true
 			}
@@ -461,7 +427,7 @@ func TestManagerFallsBackAndSaysWhichBackendTakesOver(t *testing.T) {
 	// attempt: a watcher that repeats it turns one outage into a flood.
 	time.Sleep(50 * time.Millisecond)
 	fallbacks := 0
-	for _, l := range readLogs(logs) {
+	for _, l := range logs.All() {
 		if strings.Contains(l, "event streams stopped serving") {
 			fallbacks++
 		}
@@ -478,13 +444,13 @@ func TestManagerRecordsA403FromASubscriptionAsADisabledAccount(t *testing.T) {
 	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
 	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
 
-	eventually(t, "the 403 must reach the verdict", func() bool {
+	testrec.Eventually(t, "the 403 must reach the verdict", func() bool {
 		s, _, _, _ := m.Verdict.Peek()
 		return s == StatusDisabled
 	})
 	assert.False(t, m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7}), "a disabled account must not route watches to the hub")
-	eventually(t, "the fallback must be logged", func() bool {
-		for _, l := range readLogs(logs) {
+	testrec.Eventually(t, "the fallback must be logged", func() bool {
+		for _, l := range logs.All() {
 			if strings.Contains(l, "event streams stopped serving o/r#7") {
 				return true
 			}
@@ -511,7 +477,7 @@ func TestManagerCooldownMovesTheWatchAwayAndBack(t *testing.T) {
 	assert.False(t, m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7}), "a cooled-down pull request must route away")
 	_, _, _, changed := m.Verdict.Peek()
 	_ = changed
-	eventually(t, "the cooldown must expire on its own", func() bool { return m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7}) })
+	testrec.Eventually(t, "the cooldown must expire on its own", func() bool { return m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7}) })
 }
 
 func TestManagerUnwatchDeletesTheSubscription(t *testing.T) {
@@ -521,16 +487,16 @@ func TestManagerUnwatchDeletesTheSubscription(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
-	eventually(t, "the stream must open", func() bool { return m.Serving(Ref{Owner: "o", Repo: "r", Number: 7}) })
+	testrec.Eventually(t, "the stream must open", func() bool { return m.Serving(Ref{Owner: "o", Repo: "r", Number: 7}) })
 
 	m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7})
 	close(hold)
-	eventually(t, "the subscription must be deleted after the stream closes", func() bool {
+	testrec.Eventually(t, "the subscription must be deleted after the stream closes", func() bool {
 		api.mu.Lock()
 		defer api.mu.Unlock()
 		return len(api.deleted) == 1 && api.deleted[0] == "1"
 	})
-	eventually(t, "the watcher must leave the table", func() bool { return m.WatchCount() == 0 })
+	testrec.Eventually(t, "the watcher must leave the table", func() bool { return m.WatchCount() == 0 })
 }
 
 func TestManagerStopsWhenItsContextEnds(t *testing.T) {
@@ -539,9 +505,9 @@ func TestManagerStopsWhenItsContextEnds(t *testing.T) {
 	m, _ := newTestManager(api)
 	ctx, cancel := context.WithCancel(context.Background())
 	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
-	eventually(t, "the stream must open", func() bool { return m.Serving(Ref{Owner: "o", Repo: "r", Number: 7}) })
+	testrec.Eventually(t, "the stream must open", func() bool { return m.Serving(Ref{Owner: "o", Repo: "r", Number: 7}) })
 	cancel()
-	eventually(t, "the watcher must stop with its context; no deletion is owed", func() bool { return m.WatchCount() == 0 })
+	testrec.Eventually(t, "the watcher must stop with its context; no deletion is owed", func() bool { return m.WatchCount() == 0 })
 	api.mu.Lock()
 	defer api.mu.Unlock()
 	assert.Empty(t, api.deleted, "a shutdown must leave the subscription for the successor daemon to reuse")

@@ -16,6 +16,7 @@ import (
 	"github.com/elecnix/gh-monitor/internal/hub"
 	"github.com/elecnix/gh-monitor/internal/monitor"
 	"github.com/elecnix/gh-monitor/internal/resolver"
+	"github.com/elecnix/gh-monitor/internal/testrec"
 )
 
 // stubEventAPI is a scripted Event Streams API: the probe succeeds, every
@@ -110,7 +111,7 @@ func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
 		defer mu.Unlock()
 		return append([]backend.Update(nil), updates...)
 	}
-	eventuallyTest(t, "the watch's first poll and its stream", func() bool {
+	testrec.Eventually(t, "the watch's first poll and its stream", func() bool {
 		return len(snapshot()) >= 1 && m.Serving(eventstream.Ref{Host: "github.com", Owner: "o", Repo: "r", Number: 7})
 	})
 	if got := snapshot()[0].Backend; got != backend.BackendEventStreams {
@@ -123,7 +124,7 @@ func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
 	deliver := api.deliver
 	api.mu.Unlock()
 	deliver(eventstream.Event{Type: "com.github.pull_request.check_suite.status.changed.v1"})
-	eventuallyTest(t, "the event to wake a fetch", func() bool {
+	testrec.Eventually(t, "the event to wake a fetch", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, u := range updates {
@@ -133,22 +134,9 @@ func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
 		}
 		return false
 	})
-	eventuallyTest(t, "the event's fetch to complete", func() bool {
+	testrec.Eventually(t, "the event's fetch to complete", func() bool {
 		return fetched.Load() > before
 	})
-}
-
-// eventuallyTest polls cond until it holds, failing after a generous timeout.
-func eventuallyTest(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for: %s", what)
 }
 
 // TestEventStreamsOffDisablesTheBackend pins the override: GH_MONITOR_EVENT_STREAMS=off
@@ -198,7 +186,7 @@ func TestEventStreamsSwitchIsRecordedInTheEventLog(t *testing.T) {
 	// The record is written synchronously behind the switch line, so once the
 	// line exists the file does too; the wait covers the write's visibility.
 	var rec logRecord
-	eventuallyTest(t, "the backend switch to be recorded", func() bool {
+	testrec.Eventually(t, "the backend switch to be recorded", func() bool {
 		for _, r := range recordsOfKind(readLogRecords(t, logDir), eventlog.KindBackendSwitch) {
 			if r["from"] == "event-streams" && r["to"] == "polling" {
 				rec = r
