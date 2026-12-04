@@ -204,9 +204,29 @@ func (c *Client) Delete(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/event-subscriptions/"+url.PathEscape(id), nil, nil)
 }
 
-// do runs one REST call. A non-2xx answer becomes a *statusError carrying the
-// status, message and Retry-After, which is what every caller classifies on.
+// do runs one REST call, refreshing the token and retrying once when GitHub
+// answers 401: an expired credential is the documented case for a fresh one,
+// and a second 401 ends the attempt. A non-2xx answer becomes a *statusError
+// carrying the status, message and Retry-After, which is what every caller
+// classifies on.
 func (c *Client) do(ctx context.Context, method, path string, body, out any) error {
+	err := c.doOnce(ctx, method, path, body, out, false)
+	if statusOf(err) != http.StatusUnauthorized {
+		return err
+	}
+	return c.doOnce(ctx, method, path, body, out, true)
+}
+
+// statusOf returns the HTTP status of a statusError, or 0.
+func statusOf(err error) int {
+	var se *statusError
+	if errors.As(err, &se) {
+		return se.Status
+	}
+	return 0
+}
+
+func (c *Client) doOnce(ctx context.Context, method, path string, body, out any, freshToken bool) error {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -222,7 +242,7 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	token, err := c.token(ctx, false)
+	token, err := c.token(ctx, freshToken)
 	if err != nil {
 		return err
 	}
@@ -308,11 +328,6 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 		return StreamEnd{Outcome: OutcomeSubscriptionEnded},
 			fmt.Errorf("event streams: events_url host %q is not the API host %q; refusing to send the token there", u.Host, base.Host)
 	}
-	token, err := c.token(ctx, false)
-	if err != nil {
-		return StreamEnd{Outcome: OutcomeDropped}, err
-	}
-
 	// The stream's own deadline is silence, not elapsed time: a stream may
 	// live for the subscription's 24 hours. The watchdog stops it once the
 	// idle timeout passes with no frame — heartbeat or event.
@@ -322,16 +337,29 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 	defer watchdog.Stop()
 	touch := func() { watchdog.Reset(c.idleTimeout()) }
 
-	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, eventsURL, nil)
-	if err != nil {
-		return StreamEnd{Outcome: OutcomeDropped}, fmt.Errorf("event streams: open stream: %w", err)
+	open := func(freshToken bool) (*http.Response, error) {
+		token, err := c.token(ctx, freshToken)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, eventsURL, nil)
+		if err != nil {
+			return nil, fmt.Errorf("event streams: open stream: %w", err)
+		}
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("User-Agent", "gh-monitor")
+		req.Header.Set("Cache-Control", "no-store")
+		return c.streamClient().Do(req)
 	}
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("User-Agent", "gh-monitor")
-	req.Header.Set("Cache-Control", "no-store")
 
-	resp, err := c.streamClient().Do(req)
+	resp, err := open(false)
+	if err == nil && resp.StatusCode == http.StatusUnauthorized {
+		// An expired credential earns one refresh, exactly as a REST call
+		// does; a token can expire while the daemon idles between reconnects.
+		_ = resp.Body.Close()
+		resp, err = open(true)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return StreamEnd{}, nil

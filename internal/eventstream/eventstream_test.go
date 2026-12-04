@@ -165,6 +165,108 @@ func TestProbeReportsADisabledAccount(t *testing.T) {
 	assert.Contains(t, err.Error(), "not enabled for this account")
 }
 
+// TestClientRefreshesTheTokenOnceOn401 pins the documented answer to an
+// expired credential: refresh, retry once. A second 401 is the answer.
+func TestClientRefreshesTheTokenOnceOn401(t *testing.T) {
+	var mu sync.Mutex
+	var bearers []string
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		bearers = append(bearers, r.Header.Get("Authorization"))
+		if r.Method != http.MethodPost {
+			_, _ = io.WriteString(w, `{"subscriptions":[]}`)
+			return
+		}
+		posts++
+		if posts == 1 {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":7,"events_url":"`+srvURL(r)+`/event-subscriptions/7/events"}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := &Client{
+		BaseURL: srv.URL,
+		Token: func(_ context.Context, fresh bool) (string, error) {
+			if fresh {
+				return "tok-fresh", nil
+			}
+			return "tok-stale", nil
+		},
+	}
+	_, err := c.Subscribe(context.Background(), "o", "r", 7)
+	require.NoError(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bearers, 2, "a 401 must be retried once, with a fresh token")
+	assert.Equal(t, "Bearer tok-stale", bearers[0])
+	assert.Equal(t, "Bearer tok-fresh", bearers[1])
+}
+
+// srvURL recovers the server's own URL from a request, since the handler is
+// built before the server exists.
+func srvURL(r *http.Request) string {
+	return "http://" + r.Host
+}
+
+func TestClientGivesUpOnASecond401(t *testing.T) {
+	posts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts++
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"message":"Bad credentials"}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{BaseURL: srv.URL, Token: func(context.Context, bool) (string, error) { return "tok", nil }}
+	_, err := c.Subscribe(context.Background(), "o", "r", 7)
+	require.Error(t, err)
+	assert.Equal(t, 2, posts, "one retry with a refreshed token, and no more")
+}
+
+// TestStreamRefreshesTheTokenOnceOn401 pins the refresh on the stream's own
+// handshake: a token can expire while the daemon idles between reconnects.
+func TestStreamRefreshesTheTokenOnceOn401(t *testing.T) {
+	var mu sync.Mutex
+	var bearers []string
+	streams := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		bearers = append(bearers, r.Header.Get("Authorization"))
+		streams++
+		first := streams == 1
+		mu.Unlock()
+		if first {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: github.stream.end\ndata: {\"outcome\":\"subscription_ended\"}\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c := &Client{
+		BaseURL: srv.URL,
+		Token: func(_ context.Context, fresh bool) (string, error) {
+			if fresh {
+				return "tok-fresh", nil
+			}
+			return "tok-stale", nil
+		},
+	}
+	end, err := c.Stream(context.Background(), srv.URL+"/event-subscriptions/7/events", func(Event) {})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeSubscriptionEnded, end.Outcome)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, bearers, 2)
+	assert.Equal(t, "Bearer tok-fresh", bearers[1])
+}
+
 func TestSubscribeSendsTheWebURLAndAllEventTypes(t *testing.T) {
 	s := newSSEServer(t)
 	c := testClient(t, s)
