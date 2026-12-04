@@ -691,6 +691,31 @@ func TestManagerDoesNotSpinOnAStreamThatEndsInstantly(t *testing.T) {
 	}
 }
 
+// TestManagerStopsOnASubscribeErrorItCannotFix pins the stop classification: a
+// request GitHub documents as invalid (a 422 on the resource URL or event
+// types) is a bug in this package, not a property of the pull request, and
+// retrying it forever only burns subscription calls. The watcher ends, the
+// pull request is cooled down so the router serves it elsewhere, and nothing
+// retries.
+func TestManagerStopsOnASubscribeErrorItCannotFix(t *testing.T) {
+	api := &fakeAPI{subErrs: []error{&statusError{Status: 422, Message: "Validation Failed"}}}
+	// The fake repeats its last subscribe error, so a watcher that kept
+	// retrying would keep failing here.
+	m, _ := newTestManager(api)
+	m.Cooldown = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m.Watch(ctx, Ref{Owner: "o", Repo: "r", Number: 7})
+	t.Cleanup(func() { m.Unwatch(Ref{Owner: "o", Repo: "r", Number: 7}) })
+
+	testrec.Eventually(t, "the watcher to stop", func() bool { return m.WatchCount() == 0 })
+	testrec.Eventually(t, "the pull request to route away", func() bool {
+		status, _, _, _ := m.Verdict.Peek()
+		return status == StatusEnabled && !m.PrefersHub(Ref{Owner: "o", Repo: "r", Number: 7})
+	})
+}
+
 func TestManagerStopsWhenItsContextEnds(t *testing.T) {
 	hold := make(chan struct{})
 	api := &fakeAPI{streams: []fakeStream{{hold: hold, end: StreamEnd{Outcome: OutcomeDropped}}}}

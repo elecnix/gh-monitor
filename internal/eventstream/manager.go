@@ -677,14 +677,19 @@ func (m *Manager) watch(ctx context.Context, s *prStream) {
 				return
 			}
 			outcome := m.classify(k, "subscribe", err)
-			if !outcome.stop {
-				failures++
-				if failures >= m.failThreshold() {
-					m.coolDown(k, m.now().Add(outcome.cooldown))
-				}
-			}
 			m.setServing(k, false)
 			m.noteFallback(s, err.Error())
+			if outcome.stop {
+				// GitHub refuses this request on its terms, not on the pull
+				// request's: retrying cannot fix it, so this watcher ends and
+				// the router serves the pull request by its next option.
+				m.coolDown(k, m.now().Add(outcome.cooldown))
+				return
+			}
+			failures++
+			if failures >= m.failThreshold() {
+				m.coolDown(k, m.now().Add(outcome.cooldown))
+			}
 			if wait := m.waitBefore(ctx, outcome.retryAfter, backoff); !wait {
 				return
 			}
