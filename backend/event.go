@@ -105,6 +105,11 @@ type Event struct {
 	// green verdict names its evidence: a check that is absent is not passed.
 	PassedChecks []string `json:"passed_checks,omitempty"`
 
+	// Unverified is the reason an EventCIAllGreen covers only part of the
+	// payload, and is empty when it covers it all. A truncated read reports
+	// the green with this set rather than withholding it forever.
+	Unverified string `json:"unverified,omitempty"`
+
 	// Threads holds the new/updated unresolved threads (EventNewUnresolvedThreads).
 	Threads []ThreadSummary `json:"threads,omitempty"`
 

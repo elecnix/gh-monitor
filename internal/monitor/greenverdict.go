@@ -26,6 +26,13 @@ const (
 	GreenWithheldNewHead = "new-head"
 )
 
+// GreenUnverifiedTruncated is the reason an otherwise green read still says
+// it was truncated: the payload held more check suites than the read could
+// fetch, so a check in an unread suite may be failing or still running. The
+// verdict is reported, not withheld, and its message names what is unread:
+// withholding it left a watch on such a head silent forever.
+const GreenUnverifiedTruncated = "check suite list was truncated"
+
 // ciView is the part of one CI read that the green verdict depends on.
 type ciView struct {
 	head       string
@@ -36,18 +43,33 @@ type ciView struct {
 	// observed names every check run in the payload, whatever its state, so
 	// a run that is in progress counts as present.
 	observed []string
-	// blocked is set when the read cannot vouch for completeness: the
-	// ruleset is unreadable, or the suite list was truncated.
+	// blocked is set when the read cannot vouch for completeness because the
+	// ruleset is unreadable, so even the set of required checks is unknown.
 	blocked bool
+	// truncated is set when the suite list held more suites than the read
+	// could fetch, so the verdict can only cover the suites it saw.
+	truncated bool
 	// missing and withheld are what the previous judgement recorded.
 	missing  []string
 	withheld string
 }
 
-// quiet reports whether nothing in the read is failing, pending or
-// unverifiable. Quiet is necessary for green, never sufficient.
+// quiet reports whether nothing in the read is failing or pending. Quiet is
+// necessary for green, never sufficient.
+//
+// Awaiting checks are absent required checks. On a complete read their absence
+// is a fact; on a truncated one the check may sit in a suite the read could not
+// fetch, and holding the verdict over that guess is what left a watch silent
+// forever. A truncated read therefore counts as quiet, and the judgement
+// reports the verdict unverified instead.
 func (v *ciView) quiet() bool {
-	return len(v.failing) == 0 && len(v.pending) == 0 && len(v.awaiting) == 0 && !v.blocked
+	if v.blocked {
+		return false
+	}
+	if len(v.failing) > 0 || len(v.pending) > 0 {
+		return false
+	}
+	return v.truncated || len(v.awaiting) == 0
 }
 
 // greenJudgement is the outcome of judging one read against the previous one.
@@ -58,6 +80,9 @@ type greenJudgement struct {
 	// withheld is one of the GreenWithheld* reasons when the read is quiet
 	// but not green, and empty otherwise.
 	withheld string
+	// unverified is the GreenUnverified* reason when the read is green but
+	// part of the payload went unread, and empty otherwise.
+	unverified string
 	// green is true when CI just turned green: the previous read had work in
 	// flight, or owed a green it withheld, and this read is green.
 	green bool
@@ -100,6 +125,9 @@ func judgeGreen(prev, curr *ciView) greenJudgement {
 	case prev != nil && prev.head != "" && !sameHead:
 		j.withheld = GreenWithheldNewHead
 	}
+	if curr.truncated {
+		j.unverified = GreenUnverifiedTruncated
+	}
 	prevOwed := prev != nil && (!prev.quiet() || prev.withheld != "")
 	j.green = j.withheld == "" && prevOwed
 	return j
@@ -116,7 +144,8 @@ func prCIView(s *PRStatus) *ciView {
 		successful: s.SuccessfulChecks,
 		awaiting:   s.AwaitingChecks,
 		observed:   s.ObservedChecks,
-		blocked:    s.RulesetError != "" || s.TruncatedSuites,
+		blocked:    s.RulesetError != "",
+		truncated:  s.TruncatedSuites,
 		missing:    s.MissingChecks,
 		withheld:   s.GreenWithheld,
 	}
@@ -139,7 +168,9 @@ func refCIView(s *RefStatus) *ciView {
 
 // greenEvent builds the ci-all-green event with its evidence: the checks the
 // read saw pass, by name, and the head commit the verdict belongs to.
-func greenEvent(passed []string, head CommitSummary) Event {
+// unverified is the reason the verdict covers only part of the payload, and
+// is empty when it covers it all.
+func greenEvent(passed []string, head CommitSummary, unverified string) Event {
 	commit := head
 	// The rollup read can hand the names back in any order, and a map
 	// iteration upstream can vary between runs. Sort a copy so one read
@@ -151,5 +182,6 @@ func greenEvent(passed []string, head CommitSummary) Event {
 		Type:         EventCIAllGreen,
 		PassedChecks: names,
 		Commit:       &commit,
+		Unverified:   unverified,
 	}
 }

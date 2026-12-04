@@ -233,3 +233,70 @@ func TestGreenVerdict_EvidenceOrderIsStableAcrossReads(t *testing.T) {
 		assert.Equal(t, []string{"alpha", "zeta"}, again.Event.PassedChecks)
 	}
 }
+
+// mkTruncatedGreenPR builds a head whose newest 50 check suites all passed
+// but which reports 60 on the commit: the shape a read still has after paging
+// hit its cap, or after the paging was unavailable. The unread suites are the
+// oldest ones, and nothing in the payload can say what they hold.
+func mkTruncatedGreenPR(oid string) *PullRequest {
+	pr := mkChecksPR(oid, passed("build"))
+	suites := &pr.Commits.Nodes[0].Commit.CheckSuites
+	suites.TotalCount = 60
+	return pr
+}
+
+// TestGreenVerdict_ATruncatedReadReportsAnUnverifiedGreen is the reproduction:
+// a watch armed on a head whose suite list is truncated must not sit silent
+// forever. Every visible check passed, so it reports ci-all-green, flagged
+// unverified and saying why, instead of withholding the verdict.
+func TestGreenVerdict_ATruncatedReadReportsAnUnverifiedGreen(t *testing.T) {
+	// The watch first sees a check in flight, then the same visible checks
+	// pass. The head's suite list is truncated through both reads.
+	first := mkTruncatedGreenPR("head1")
+	first.Commits.Nodes[0].Commit.CheckSuites.Nodes[0].Status = "IN_PROGRESS"
+	polls := consumePolls(t,
+		first,
+		mkTruncatedGreenPR("head1"),
+	)
+	got := greenIn(polls[0])
+	require.NotNil(t, got, "a truncated read with every visible check passed still reports the green")
+
+	n := Render(*got, prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "unverified")
+	assert.Contains(t, n.Message, "truncated")
+	assert.Contains(t, n.PassedChecks, "build", "the green still names the checks it saw pass")
+}
+
+// TestGreenVerdict_AFirstPollOnATruncatedReadReportsTheSameGreen: a --once
+// read or a watch armed on such a head takes the first-poll path, which must
+// report the same flagged green.
+func TestGreenVerdict_AFirstPollOnATruncatedReadReportsTheSameGreen(t *testing.T) {
+	var got []backend.Update
+	c := NewPRConsumer(greenOpts())
+	c.Consume(Snapshot(mkTruncatedGreenPR("head1"), SnapshotOptions{}), func(u backend.Update) {
+		got = append(got, u)
+	})
+	green := greenIn(got)
+	require.NotNil(t, green)
+	n := Render(*green, prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "truncated")
+}
+
+// TestGreenVerdict_ARequiredCheckInTheUnreadPartDoesNotHoldTheVerdictBack: the
+// ruleset's required check is absent from a truncated payload, but it may
+// simply sit in a suite the read could not see. Withholding the verdict over
+// that guess is what kept the watch silent; the green is reported unverified
+// instead, and a complete read still withholds it.
+func TestGreenVerdict_ARequiredCheckInTheUnreadPartDoesNotHoldTheVerdictBack(t *testing.T) {
+	required := &RulesetChecks{Contexts: []string{"required-build"}}
+
+	truncated := Snapshot(mkTruncatedGreenPR("head1"), SnapshotOptions{RulesetChecks: required})
+	require.Contains(t, truncated.AwaitingChecks, "required-build")
+	assert.True(t, ciAllGreen(truncated), "an absent required check on a truncated read is unverified, not withheld")
+
+	complete := Snapshot(mkChecksPR("head1", passed("build")), SnapshotOptions{RulesetChecks: required})
+	require.Contains(t, complete.AwaitingChecks, "required-build")
+	assert.False(t, ciAllGreen(complete), "an absent required check on a complete read still withholds the green")
+}

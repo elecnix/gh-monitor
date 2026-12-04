@@ -134,7 +134,7 @@ func diffImpl(prev *PRStatus, curr *PRStatus, retrigger bool) []Event {
 	j := judgeGreen(prCIView(prev), prCIView(curr))
 	curr.MissingChecks, curr.GreenWithheld = j.missing, j.withheld
 	if j.green {
-		events = append(events, greenEvent(curr.SuccessfulChecks, curr.LastCommit))
+		events = append(events, greenEvent(curr.SuccessfulChecks, curr.LastCommit, j.unverified))
 	}
 
 	// New or updated unresolved threads.
@@ -289,7 +289,7 @@ func DiffRef(prev *RefStatus, curr *RefStatus) []Event {
 			ShortOid:        curr.ShortOid,
 			Author:          curr.Author,
 			MessageHeadline: curr.MessageHeadline,
-		}))
+		}, j.unverified))
 	}
 
 	// New commit (OID changed).

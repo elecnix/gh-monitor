@@ -154,10 +154,11 @@ type Notification struct {
 	// Timestamp is when that read was made.
 	PassedChecks []string `json:"passed_checks,omitempty"`
 	HeadSHA      string   `json:"head_sha,omitempty"`
-	// GreenUnverified marks a ci-all-green that names no passed check, so
-	// nothing shows the checks were there to pass. The event is still
-	// delivered; the field and the message's "⚠ unverified" suffix say what
-	// it is worth.
+	// GreenUnverified marks a ci-all-green that does not stand for every
+	// check passing: it names no passed check, so nothing shows the checks
+	// were there to pass, or its check suite list was truncated, so part of
+	// the payload went unread. The event is still delivered; the field and
+	// the message's "⚠ unverified" suffix say what it is worth.
 	GreenUnverified bool   `json:"green_unverified,omitempty"`
 	CommitShortOid  string `json:"commit_short_oid,omitempty"`
 	CommitAuthor    string `json:"commit_author,omitempty"`
@@ -244,13 +245,11 @@ func Jittered(d time.Duration) time.Duration {
 // When AwaitingChecks is non-empty, CI is not green: required checks from the
 // branch ruleset have not yet been created. When RulesetError is non-empty,
 // the required set is unknown and the monitor stays quiet rather than guessing.
-// When TruncatedSuites is true, the payload is incomplete and the monitor
-// cannot confirm that all checks ran.
+// A truncated suite list is green only as far as it was read, so it still
+// reads as green here, reported unverified rather than withheld; the rule is
+// the ciView one every diff uses.
 func ciAllGreen(s *PRStatus) bool {
-	return !s.Merged && s.State != "CLOSED" &&
-		len(s.FailingChecks) == 0 && len(s.PendingChecks) == 0 &&
-		len(s.AwaitingChecks) == 0 && s.RulesetError == "" &&
-		!s.TruncatedSuites &&
+	return !s.Merged && s.State != "CLOSED" && prCIView(s).quiet() &&
 		len(s.SuccessfulChecks) > 0
 }
 
@@ -342,7 +341,9 @@ func renderNotificationPR(opts RunOptions, status *PRStatus, typ string, ev Even
 	if status != nil && status.RulesetError != "" {
 		msg = msg + " | ⚠ ruleset: " + status.RulesetError
 	}
-	if status != nil && status.TruncatedSuites {
+	if status != nil && status.TruncatedSuites && ev.Type != EventCIAllGreen {
+		// The green's own suffix says what the truncation is worth for the
+		// verdict; on every other event it is a caveat about the snapshot.
 		msg = msg + " | ⚠ check suite list was truncated — snapshot may be incomplete"
 	}
 	msg += unverifiedGreenSuffix(ev)
@@ -616,14 +617,19 @@ func withGreenEvidence(ev Event, passed []string, head CommitSummary) Event {
 	return ev
 }
 
-// unverifiedGreenSuffix flags a ci-all-green that names no passed check: it
-// says nothing failed among the checks its sender could read, which is not
-// the same as every check passing.
+// unverifiedGreenSuffix flags a ci-all-green that does not stand for every
+// check passing: the sender named no passed check, or the read could not
+// fetch the whole suite list.
 func unverifiedGreenSuffix(ev Event) string {
-	if ev.Type != EventCIAllGreen || len(ev.PassedChecks) > 0 {
+	switch {
+	case ev.Type != EventCIAllGreen:
 		return ""
+	case ev.Unverified != "":
+		return " | ⚠ unverified: " + ev.Unverified + ", so a check in a part this read could not see may be failing or still running"
+	case len(ev.PassedChecks) == 0:
+		return " | ⚠ unverified: the sender named no passed check, so a check may be missing rather than passed"
 	}
-	return " | ⚠ unverified: the sender named no passed check, so a check may be missing rather than passed"
+	return ""
 }
 
 // setGreenVars fills the tokens of a ci-all-green message from its evidence.
@@ -638,7 +644,7 @@ func setGreenVars(vars map[string]string, ev Event) {
 // greenFields copies a ci-all-green's evidence onto its notification.
 func greenFields(n *Notification, vars map[string]string, ev Event) {
 	n.PassedChecks = ev.PassedChecks
-	n.GreenUnverified = len(ev.PassedChecks) == 0
+	n.GreenUnverified = len(ev.PassedChecks) == 0 || ev.Unverified != ""
 	if ev.Commit != nil {
 		n.HeadSHA = ev.Commit.Oid
 		n.CommitShortOid = ev.Commit.ShortOid

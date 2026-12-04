@@ -193,24 +193,32 @@ type PullRequest struct {
 	Commits       CommitNodes  `json:"commits"`
 
 	// threadPages is the number of follow-up queries the fetch spent reading
-	// review threads older than the newest 25. It is not part of the payload:
-	// it is what the read cost, and the pacer spends it (ExtraGraphQLPoints).
+	// review threads older than the newest 25, and suitePages the number it
+	// spent reading check suites older than the newest 50. Neither is part of
+	// the payload: they are what the read cost, and the pacer spends them
+	// (ExtraGraphQLPoints).
 	threadPages int
+	suitePages  int
 }
 
 // RecordThreadPages records the follow-up queries a fetch spent reading
 // review threads older than the newest 25.
 func (pr *PullRequest) RecordThreadPages(pages int) { pr.threadPages += pages }
 
+// RecordSuitePages records the follow-up queries a fetch spent reading
+// check suites older than the newest 50.
+func (pr *PullRequest) RecordSuitePages(pages int) { pr.suitePages += pages }
+
 // ExtraGraphQLPoints returns the GraphQL points a fetch of this pull request
 // spent beyond its tier's base poll cost. Each follow-up page of review
-// threads is one query that bills about one point, so the count of follow-up
-// pages is the extra cost (issue #252).
+// threads or check suites is one query that bills about one point, so the
+// count of follow-up pages is the extra cost: thread pages were issue #252,
+// and suite pages come from a head with more than 50 check suites.
 func (pr *PullRequest) ExtraGraphQLPoints() float64 {
 	if pr == nil {
 		return 0
 	}
-	return float64(pr.threadPages)
+	return float64(pr.threadPages + pr.suitePages)
 }
 
 type CommentNodes struct {
@@ -297,6 +305,11 @@ type GitActor struct {
 type SuiteNodes struct {
 	Nodes      []CheckSuite `json:"nodes"`
 	TotalCount int          `json:"totalCount"`
+	// PageInfo says whether older suites remain. A `last: N` page returns
+	// the newest N, so when the connection is longer than one page the
+	// suites it leaves out are the oldest ones, and the read pages backwards
+	// to reach them.
+	PageInfo PageInfo `json:"pageInfo"`
 }
 
 type CheckSuite struct {
@@ -495,6 +508,12 @@ func (s *Service) FetchWithTier(identity *resolver.Identity, number int, tier Qu
 			return nil, err
 		}
 	}
+	if len(pr.Commits.Nodes) > 0 {
+		details := &pr.Commits.Nodes[0].Commit
+		if err := s.fillOlderSuites(identity.Owner, identity.Repo, details.Oid, &details.CheckSuites, pr, tier); err != nil {
+			return nil, err
+		}
+	}
 	if tier.HasAnnotations() {
 		key := fmt.Sprintf("pr:%s/%s#%d", identity.Owner, identity.Repo, number)
 		var suites []CheckSuite
@@ -561,6 +580,63 @@ func (s *Service) fillOlderThreads(identity *resolver.Identity, number int, pr *
 	return nil
 }
 
+// maxOlderSuitePages bounds the follow-up reads of older check suites, at 50
+// suites a page: nine pages bring the read to 500, as many as the REST
+// fallback's five pages of 100. What lies past the cap is still reported as a
+// truncated payload, never silently dropped.
+const maxOlderSuitePages = 9
+
+// fillOlderSuites appends every check suite older than the snapshot query's
+// newest 50 to suites, oldest page first, by paging the connection backwards
+// from the cursor the snapshot query returned. A `last: 50` read
+// returns the newest 50 suites, so a head commit with more leaves out its
+// oldest ones, and a single-page read called that head truncated forever:
+// the verdict could not go green, and a watch on it never reported.
+//
+// Each older page is its own query of about one point. pr, when not nil,
+// records how many pages were read so the pacer can spend them. A page that
+// cannot be read fails the fetch, because a shorter list would read as a
+// complete payload; so do a page that reports more pages yet but no cursor to
+// continue from, and a cursor that does not advance.
+func (s *Service) fillOlderSuites(owner, repo, oid string, suites *SuiteNodes, pr *PullRequest, tier QueryTier) error {
+	page := suites
+	read := 0
+	for page.PageInfo.HasPreviousPage && read < maxOlderSuitePages {
+		before := page.PageInfo.StartCursor
+		if before == "" {
+			return fmt.Errorf("check suites: page reports older suites but names no cursor")
+		}
+		var resp struct {
+			Repository struct {
+				Object *CommitObject `json:"object"`
+			} `json:"repository"`
+		}
+		err := s.API.GraphQL(MonitorSuitesPageQuery(tier), map[string]interface{}{
+			"owner":  owner,
+			"repo":   repo,
+			"oid":    oid,
+			"before": before,
+		}, &resp)
+		if err != nil {
+			return fmt.Errorf("reading older check suites: %w", err)
+		}
+		if resp.Repository.Object == nil {
+			return fmt.Errorf("check suites: commit %s not found or not accessible", oid)
+		}
+		older := &resp.Repository.Object.CheckSuites
+		if older.PageInfo.StartCursor == before {
+			return fmt.Errorf("check suites: cursor %q did not advance", before)
+		}
+		if pr != nil {
+			pr.RecordSuitePages(1)
+		}
+		read++
+		suites.Nodes = append(older.Nodes, suites.Nodes...)
+		page = older
+	}
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // Ref / commit monitoring
 // ---------------------------------------------------------------------------
@@ -619,6 +695,9 @@ func (s *Service) FetchRefWithTier(owner, repo, ref string, tier QueryTier) (*Re
 	if result.Repository.Ref == nil {
 		return nil, fmt.Errorf("ref not found or not accessible")
 	}
+	if err := s.fillOlderSuites(owner, repo, result.Repository.Ref.Target.Oid, &result.Repository.Ref.Target.CheckSuites, nil, tier); err != nil {
+		return nil, err
+	}
 	if tier.HasAnnotations() {
 		key := fmt.Sprintf("ref:%s/%s@%s", owner, repo, ref)
 		if err := s.fillAnnotations(key, owner, repo, result.Repository.Ref.Target.Oid, result.Repository.Ref.Target.CheckSuites.Nodes); err != nil {
@@ -646,6 +725,9 @@ func (s *Service) FetchCommitWithTier(owner, repo, sha string, tier QueryTier) (
 	}
 	if result.Repository.Object == nil {
 		return nil, fmt.Errorf("commit not found or not accessible")
+	}
+	if err := s.fillOlderSuites(owner, repo, result.Repository.Object.Oid, &result.Repository.Object.CheckSuites, nil, tier); err != nil {
+		return nil, err
 	}
 	if tier.HasAnnotations() {
 		key := fmt.Sprintf("commit:%s/%s@%s", owner, repo, sha)

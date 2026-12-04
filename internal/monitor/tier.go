@@ -126,12 +126,14 @@ const monitorPRTemplate = `query MonitorPR($owner: String!, $repo: String!, $num
             authors(first: 10) { nodes { name user { login } } }
             checkSuites(last: 50) {
               totalCount
+              pageInfo { hasPreviousPage startCursor }
               nodes {
                 conclusion
                 status
                 app { name slug }
                 workflowRun { url workflow { name } }
                 checkRuns(last: 50) {
+                  totalCount
                   nodes { name conclusion status startedAt completedAt detailsUrl permalink
 %s
                   }
@@ -257,12 +259,14 @@ const refCommitTargetFragment = `    ref(qualifiedName: $ref) {
           authors(first: 10) { nodes { name user { login } } }
           checkSuites(last: 50) {
             totalCount
+            pageInfo { hasPreviousPage startCursor }
             nodes {
               conclusion
               status
               app { name slug }
               workflowRun { url workflow { name } }
               checkRuns(last: 50) {
+                totalCount
                 nodes { name conclusion status startedAt completedAt detailsUrl permalink
 %s
                 }
@@ -281,12 +285,14 @@ const commitObjectFragment = `    object(oid: $oid) {
         authors(first: 10) { nodes { name user { login } } }
         checkSuites(last: 50) {
           totalCount
+          pageInfo { hasPreviousPage startCursor }
           nodes {
             conclusion
             status
             app { name slug }
             workflowRun { url workflow { name } }
             checkRuns(last: 50) {
+              totalCount
               nodes { name conclusion status startedAt completedAt detailsUrl permalink
 %s
               }
@@ -297,6 +303,48 @@ const commitObjectFragment = `    object(oid: $oid) {
       }
     }
 `
+
+// monitorSuitesPageTemplate reads one older page of a commit's check suites,
+// ending at the $before cursor, in the same shape the snapshot query reads.
+// A `last: 50` page is the newest 50 suites, so the suites a single-page read
+// leaves out are the oldest ones. The follow-up is one point per page, which
+// ExtraGraphQLPoints reports and the pacer spends. The query declares no
+// variable it does not use: a declaration without a reference is a GraphQL
+// error.
+const monitorSuitesPageTemplate = `query MonitorSuitesPage($owner: String!, $repo: String!, $oid: GitObjectID!, $before: String) {
+  repository(owner: $owner, name: $repo) {
+    object(oid: $oid) {
+      ... on Commit {
+        checkSuites(last: 50, before: $before) {
+          totalCount
+          pageInfo { hasPreviousPage startCursor }
+          nodes {
+            conclusion
+            status
+            app { name slug }
+            workflowRun { url workflow { name } }
+            checkRuns(last: 50) {
+              totalCount
+              nodes { name conclusion status startedAt completedAt detailsUrl permalink
+%s
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+// MonitorSuitesPageQuery returns the query that reads one page of check
+// suites older than before, at the given tier.
+func MonitorSuitesPageQuery(tier QueryTier) string {
+	anns := ""
+	if tier.HasAnnotations() {
+		anns = annotationsFragment
+	}
+	return fmt.Sprintf(monitorSuitesPageTemplate, anns)
+}
 
 // MonitorThreadsPageQuery returns the query that reads one page of review
 // threads older than before.

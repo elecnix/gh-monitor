@@ -408,7 +408,7 @@ Emitted by `monitor` as one NDJSON object per line (one event per genuinely-new 
     },
     "green_unverified": {
       "type": "boolean",
-      "description": "True on a ci-all-green that names no passed check, so nothing shows the checks were present to pass. The event is still delivered, and its message ends with a warning (omitted when false)"
+      "description": "True on a ci-all-green that names no passed check, or whose check suite list was truncated, so nothing shows every check was present to pass. The event is still delivered, and its message ends with a warning (omitted when false)"
     },
     "commit_short_oid": {
       "type": "string",
