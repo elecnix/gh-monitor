@@ -178,11 +178,21 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 
 	// One fetch: the backlog on the first move, a catch-up against the
 	// delivered baseline afterwards.
-	if !w.fetchOnce(mode) {
+	seeded, seedFailed := w.fetchOnce(mode)
+	if !seeded {
 		return phaseEnded
 	}
 	if w.ctx.Err() != nil {
 		return phaseEnded
+	}
+	if seedFailed && w.baseline == "" {
+		// The seeding read reported degraded and carried no observation. A
+		// sub-daemon has no baseline to serve from and nothing would retry
+		// the read, so the watch would go dark. Stay on the hub, which polls
+		// until the read recovers.
+		w.noteFailover(p.Name(), "the backlog fetch produced no observation")
+		w.notice(fmt.Sprintf("⚠️ could not read the backlog of %s; polling it through the hub instead", w.t))
+		return phaseDied
 	}
 
 	sctx, cancel := context.WithCancel(w.ctx)
@@ -248,7 +258,7 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 			}
 			// Quiet for the whole interval: read the target once, in case the
 			// webhook stopped delivering or never carried the event we need.
-			if !w.fetchOnce(mode) {
+			if ok, _ := w.fetchOnce(mode); !ok {
 				return phaseEnded
 			}
 			lastSafety = time.Now()
@@ -280,8 +290,10 @@ func (w *coverWatch) safetyText() string {
 }
 
 // fetchOnce reads the target through the hub once against the baseline and
-// delivers what changed. It reports false when the watch is over.
-func (w *coverWatch) fetchOnce(mode string) bool {
+// delivers what changed. It reports false when the watch is over, and
+// separately whether the read reported degraded: a one-shot read has no next
+// poll to recover on, so that flag is how the caller learns the read failed.
+func (w *coverWatch) fetchOnce(mode string) (ok, degraded bool) {
 	o := w.opts
 	o.Once = true
 	o.Timeout = 0
@@ -289,14 +301,17 @@ func (w *coverWatch) fetchOnce(mode string) bool {
 	ch, err := w.s.Fallback.Watch(w.ctx, w.t, o)
 	if err != nil {
 		w.notice(fmt.Sprintf("⚠️ could not fetch %s (%v); sub-daemon updates continue from the last known state", w.t, err))
-		return true
+		return true, true
 	}
 	for u := range ch {
+		if u.Event.Type == backend.EventDegraded {
+			degraded = true
+		}
 		if !w.deliver(u, mode) {
-			return false
+			return false, degraded
 		}
 	}
-	return true
+	return true, degraded
 }
 
 // noteFailover records that the watch moved from a sub-daemon to the hub

@@ -24,6 +24,7 @@ type scriptHub struct {
 	opts       []backend.WatchOptions
 	active     int
 	failing    bool // the continuous first poll reports a failing check
+	onceFails  bool // the seeding read fails the way a GraphQL error does
 }
 
 func (h *scriptHub) Watch(ctx context.Context, t backend.Target, opts backend.WatchOptions) (<-chan backend.Update, error) {
@@ -40,6 +41,14 @@ func (h *scriptHub) Watch(ctx context.Context, t backend.Target, opts backend.Wa
 
 	ch := make(chan backend.Update, 4)
 	if opts.Once {
+		if h.onceFails {
+			ch <- backend.Update{Target: t, Event: backend.Event{
+				Type: backend.EventDegraded, DegradedSurface: "graphql",
+				DegradedMessage: "graphql: unavailable",
+			}, At: time.Now()}
+			close(ch)
+			return ch, nil
+		}
 		ch <- backend.Update{Target: t, Event: backend.Event{Type: backend.EventAllClear}, Status: testStatus{Note: "catchup"}, At: time.Now()}
 		close(ch)
 		return ch, nil
@@ -404,5 +413,38 @@ func TestSubdaemonWithoutCoverageKeepsPerKindRouting(t *testing.T) {
 	eventually(t, "per-kind routing to the sub-daemon", func() bool { return sub.watchCalls() == 1 })
 	if _, cont, _ := hub.counts(); cont != 0 {
 		t.Fatalf("a sub-daemon without the coverage capability must keep today's routing; hub continuous = %d", cont)
+	}
+}
+
+// TestCoveredFirstWatchFallsBackWhenTheBacklogReadFails pins the same
+// recovery contract on the coverage path: a covered repository whose seeding
+// read fails must not be handed to a sub-daemon that has no baseline to
+// serve from and nothing to retry. The watch stays on the hub, which polls
+// until the read recovers.
+func TestCoveredFirstWatchFallsBackWhenTheBacklogReadFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	rig := newCovRig(t, ctx, time.Hour, func(m *CoverageMap) {
+		m.Apply("fakebroker", remote.CoverageEntry{Repo: "o/r", Covered: true, LastEvent: time.Now()})
+	})
+	rig.hub.onceFails = true
+	_, seen := rig.watch(t, ctx)
+
+	eventually(t, "the hub serves the watch after the failed backlog read", func() bool {
+		return countType(seen(), backend.EventFirstPoll) == 1
+	})
+	// A later coverage change may hand the watch back to the sub-daemon, but
+	// only with the baseline the hub just delivered: a baseline-less watch is
+	// the shape that goes dark after the degraded notice.
+	rig.sub.mu.Lock()
+	baselines := make([]string, len(rig.sub.opts))
+	for i, o := range rig.sub.opts {
+		baselines[i] = o.Baseline
+	}
+	rig.sub.mu.Unlock()
+	for _, b := range baselines {
+		if b == "" {
+			t.Fatalf("a sub-daemon was handed a watch whose backlog read produced no observation; baselines = %q", baselines)
+		}
 	}
 }
