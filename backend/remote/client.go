@@ -185,16 +185,28 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 	}
 	// since is when the current loss began, carried into the restored notice
 	// so the gap is stated as one interval rather than two timestamps a
-	// reader has to line up.
-	var since string
+	// reader has to line up. It is also the open-episode mark: a loss starts
+	// one, and only resumed delivery ends it. causeOfEpisode records how the
+	// episode began, for the restored notice.
+	var since, causeOfEpisode string
 	// lost is the reader's side of a dropped stream (issue #246). The degrade
 	// notice says what happened to a watcher; this one carries the state that
 	// decides whether the target reading a consumer holds is still current,
 	// and the cause that says whether the server closed the stream on purpose
 	// or the transport broke. ending marks a stream nothing will reconnect, so
 	// the notice does not claim a reconnect that cannot come.
+	//
+	// One notice per episode: a server that keeps refusing the watch must not
+	// turn one outage into a stream of identical notices. The episode ends at
+	// resumed delivery, not at a successful dial, because a server that
+	// accepts the watch and then refuses it would otherwise alternate
+	// lost/restored forever.
 	lost := func(msg, cause string, ending bool) {
+		if since != "" {
+			return
+		}
 		since = time.Now().UTC().Format(time.RFC3339)
+		causeOfEpisode = cause
 		connection := backend.ConnectionLost
 		if ending {
 			connection = backend.ConnectionGone
@@ -212,6 +224,27 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 			At: time.Now(),
 		})
 	}
+	// resumed reports that the stream is delivering again, before the first
+	// update of the resumed stream: a reader must never take the last
+	// pre-loss state for current, and a watch must never claim it is back
+	// while nothing reaches it.
+	resumed := func() {
+		if since == "" {
+			return
+		}
+		emit(backend.Update{
+			Target: t,
+			Event: backend.Event{
+				Type:            backend.EventDegraded,
+				Notice:          fmt.Sprintf("✅ reconnected to %s; resuming the watch from where it left off", p.hello.Name),
+				Connection:      backend.ConnectionRestored,
+				ConnectionCause: causeOfEpisode,
+				ConnectionSince: since,
+			},
+			At: time.Now(),
+		})
+		since = ""
+	}
 
 	backoff := reconnectStart
 	for {
@@ -226,15 +259,30 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 			}
 		}()
 
-		clean, err := p.stream(ctx, t, br, emit)
+		// The first update after a loss is the proof delivery resumed; the
+		// restored notice precedes it. Every other stream forwards directly.
+		deliver := emit
+		if since != "" {
+			deliver = func(u backend.Update) bool {
+				resumed()
+				return emit(u)
+			}
+		}
+		clean, delivered, err := p.stream(ctx, t, br, deliver)
 		close(done)
 		_ = conn.Close()
+		if delivered {
+			// A stream that served something resets the retry cadence; a
+			// stream that keeps refusing keeps growing the wait.
+			backoff = reconnectStart
+		}
 		if clean || ctx.Err() != nil {
 			return
 		}
 		cause := backend.ConnectionBroken
 		var closed closedError
-		if errors.As(err, &closed) {
+		var refused serverError
+		if errors.As(err, &closed) || errors.As(err, &refused) {
 			cause = backend.ConnectionClosed
 		}
 		if !p.hello.Resumable {
@@ -273,19 +321,7 @@ func (p *Provider) pumpWatch(ctx context.Context, t backend.Target, opts backend
 				continue
 			}
 			attempts = 0
-			emit(backend.Update{
-				Target: t,
-				Event: backend.Event{
-					Type:            backend.EventDegraded,
-					Notice:          fmt.Sprintf("✅ reconnected to %s; resuming the watch from where it left off", p.hello.Name),
-					Connection:      backend.ConnectionRestored,
-					ConnectionCause: cause,
-					ConnectionSince: since,
-				},
-				At: time.Now(),
-			})
 			conn, br = reconn, rbr
-			backoff = reconnectStart
 			break
 		}
 	}
@@ -299,48 +335,54 @@ func (e closedError) Error() string {
 	return fmt.Sprintf("daemon closed the stream (%s)", e.reason)
 }
 
+// serverError is a watch the server accepted and then refused with an error
+// frame. The stream is not finished: a resumable server may be able to serve
+// the watch again, so pumpWatch retries it like any other broken stream
+// instead of letting the watch end on the refusal.
+type serverError struct{ msg string }
+
+func (e serverError) Error() string { return e.msg }
+
 // stream reads frames from an established watch until it ends cleanly
-// (end-of-stream, terminal update, server error frame, or caller cancel —
-// clean=true) or the transport breaks (clean=false, with the error).
-func (p *Provider) stream(ctx context.Context, t backend.Target, br *bufio.Reader, emit func(backend.Update) bool) (bool, error) {
+// (end-of-stream, terminal update, or caller cancel — clean=true), the server
+// refuses it with an error frame (clean=false, serverError), or the transport
+// breaks (clean=false, with the error). delivered reports whether any update
+// reached the caller, which is the client's only evidence that a stream is
+// actually serving it.
+func (p *Provider) stream(ctx context.Context, t backend.Target, br *bufio.Reader, emit func(backend.Update) bool) (clean, delivered bool, err error) {
 	for {
 		var frame Frame
-		if err := readJSON(br, &frame); err != nil {
+		if rerr := readJSON(br, &frame); rerr != nil {
 			if ctx.Err() != nil {
-				return true, nil // the caller stopped watching; nothing to report
+				return true, delivered, nil // the caller stopped watching; nothing to report
 			}
-			if errors.Is(err, io.EOF) {
-				err = errors.New("stream ended without an end-of-stream frame")
+			if errors.Is(rerr, io.EOF) {
+				rerr = errors.New("stream ended without an end-of-stream frame")
 			}
-			return false, err
+			return false, delivered, rerr
 		}
 		switch {
 		case frame.Error != "":
-			degrade := errors.New(frame.Error)
-			emit(backend.Update{
-				Target: t,
-				Event: backend.Event{
-					Type:            backend.EventDegraded,
-					DegradedSurface: "backend",
-					DegradedMessage: fmt.Sprintf("%s: %v", p.hello.Name, degrade),
-				},
-				At: time.Now(),
-			})
-			return true, nil
+			// The server accepted the stream and then refused the watch. A
+			// resumable server may recover, so this is a retryable break, not
+			// a clean end: ending here would leave the watch dark right after
+			// reporting it degraded.
+			return false, delivered, serverError{msg: frame.Error}
 		case frame.Done:
-			return true, nil
+			return true, delivered, nil
 		case frame.Closing != "":
 			// The server is giving the watch up on purpose and says why
 			// (issue #246): a daemon handing its socket to a successor, or
 			// stopping. That is not a broken stream, and the reconnect that
 			// follows must say so.
-			return false, closedError{reason: frame.Closing}
+			return false, delivered, closedError{reason: frame.Closing}
 		case frame.Update != nil:
+			delivered = true
 			if !emit(*frame.Update) {
-				return true, nil
+				return true, delivered, nil
 			}
 			if frame.Update.Terminal {
-				return true, nil
+				return true, delivered, nil
 			}
 		}
 	}

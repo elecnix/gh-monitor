@@ -125,6 +125,7 @@ func (s RoutingSource) handOff(ctx context.Context, t backend.Target, opts backe
 		first.Timeout = 0
 		rest := opts
 		reported := false
+		backlogFailed := false
 		backlog, err := s.Fallback.Watch(ctx, t, first)
 		if err != nil {
 			notice := fmt.Sprintf("⚠️ could not fetch the backlog of %s (%v); sub-daemon %s reports only later changes", t, err, p.Name())
@@ -143,6 +144,9 @@ func (s RoutingSource) handOff(ctx context.Context, t backend.Target, opts backe
 				if u.Event.Type == backend.EventFirstPoll {
 					reported = true
 				}
+				if u.Event.Type == backend.EventDegraded && u.Status == nil {
+					backlogFailed = true
+				}
 				if u.Status != nil {
 					if b, err := json.Marshal(u.Status); err == nil {
 						rest.Baseline = string(b)
@@ -151,6 +155,20 @@ func (s RoutingSource) handOff(ctx context.Context, t backend.Target, opts backe
 			}
 		}
 		if ctx.Err() != nil {
+			return
+		}
+		if backlogFailed && rest.Baseline == "" {
+			// The backlog read reported degraded and carried no observation.
+			// A sub-daemon has no baseline to serve from, and nothing would
+			// retry the failed read, so the watch would go dark after the
+			// degraded notice. Keep it on the hub, whose poller retries with
+			// backoff and announces the recovery, and say why.
+			s.noteFailover(t, p.Name(), "the backlog fetch produced no observation")
+			notice := fmt.Sprintf("⚠️ could not read the backlog of %s; polling it through the hub until it recovers", t)
+			fb, ferr := s.fallback(ctx, t, rest, notice)
+			if ferr == nil {
+				forward(fb)
+			}
 			return
 		}
 
