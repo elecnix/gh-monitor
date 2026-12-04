@@ -343,3 +343,21 @@ func TestGreenVerdict_ATruncatedReadDoesNotWithholdOnAVanishedCheck(t *testing.T
 	)
 	assert.Nil(t, greenIn(complete[0]), "a complete read still treats a vanished check as work in flight")
 }
+
+// TestGreenVerdict_AGreenOwedAcrossATruncatedReadIsNotLost answers a review
+// question: relaxing quiet() for a truncated read does not let a green owed
+// from before it go missing. The truncated read that is quiet fires the green
+// itself, so the complete read after it has nothing left to report; the green
+// moved earlier, it did not vanish.
+func TestGreenVerdict_AGreenOwedAcrossATruncatedReadIsNotLost(t *testing.T) {
+	polls := consumePolls(t,
+		mkChecksPR("head1", passed("build"), running("extra")),
+		mkTruncatedGreenPR("head1"),
+		mkChecksPR("head1", passed("build")),
+	)
+	got := greenIn(polls[0])
+	require.NotNil(t, got, "the green owed after the pending read arrives at the truncated read")
+	n := Render(*got, prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Nil(t, greenIn(polls[1]), "the complete read after it has no second green to report")
+}
