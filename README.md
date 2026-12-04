@@ -772,7 +772,8 @@ Each logged update carries the serving path that produced it in a `source` field
 
 The daemon writes its own activity into the same log, so the polling itself is visible rather than inferred:
 
-- `{"kind":"hub-fetch", ...}` — one hub fetch: the target, the `tier` it was read at, and `changed`, whether the read found anything different. A poll that changes nothing delivers no update, so only the hub can say that it looked and found nothing.
+- `{"kind":"hub-fetch", ...}` — one hub fetch: the target, the `tier` it was read at, `changed`, whether the read found anything different, and `backend`, the wake path that made the fetch run. A poll that changes nothing delivers no update, so only the hub can say that it looked and found nothing.
+- `{"kind":"backend-switch", ...}` — one target moving between wake paths: `from`, `to`, and why. It is the record behind the one line a watch prints when its stream drops and a lower backend takes over, kept where a detached daemon's `/dev/null` stderr cannot lose it.
 - `{"kind":"hub-failover", ...}` — a watch that fell back from a sub-daemon to the hub: the target, the sub-daemon it came from (`from`), and why. The fallback is not free — the sub-daemon served the watch at no API cost, and the hub takes over with a poll.
 - `{"kind":"watch-end", ...}` — a watch stream that ended: the target, `reason`, the `closing` sentence the daemon gave the client when it closed the stream itself, and `served_ms`, how long the stream lived. `reason` separates `client-gone` (the client hung up) from `server-closing` (the daemon stopped, reloaded, or handed its socket to a successor) and `write-failed` (a frame it could not deliver). A client that reconnects reports only that its stream ended, so this is the record that says whether the stream ended at the proxy in front of the daemon or at the daemon itself ([#223](https://github.com/elecnix/gh-monitor/issues/223)).
 
