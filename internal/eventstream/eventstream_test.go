@@ -75,6 +75,9 @@ type sseServer struct {
 	streamHold chan struct{}
 	// streamCode, when non-2xx, answers the stream request with that status.
 	streamCode int
+	// heartbeat, when non-zero, sends a comment line that often until the
+	// stream is cancelled, and sends no event at all.
+	heartbeat time.Duration
 }
 
 func newSSEServer(t *testing.T) *sseServer {
@@ -84,6 +87,7 @@ func newSSEServer(t *testing.T) *sseServer {
 		s.mu.Lock()
 		s.requests = append(s.requests, r.Method+" "+r.URL.Path)
 		hold, code, frames := s.streamHold, s.streamCode, s.streamFrames
+		heartbeat := s.heartbeat
 		s.mu.Unlock()
 
 		switch {
@@ -109,6 +113,25 @@ func newSSEServer(t *testing.T) *sseServer {
 			for _, f := range frames {
 				_, _ = io.WriteString(w, f)
 				fl.Flush()
+			}
+			var holdCh <-chan struct{}
+			if hold != nil {
+				holdCh = hold
+			}
+			if heartbeat > 0 {
+				t := time.NewTicker(heartbeat)
+				defer t.Stop()
+				for {
+					select {
+					case <-r.Context().Done():
+						return
+					case <-holdCh:
+						return
+					case <-t.C:
+						_, _ = io.WriteString(w, ": heartbeat\n\n")
+						fl.Flush()
+					}
+				}
 			}
 			if hold != nil {
 				<-hold
@@ -210,6 +233,40 @@ func TestStreamTreatsASilentStreamAsDropped(t *testing.T) {
 	assert.Equal(t, OutcomeDropped, end.Outcome)
 	assert.ErrorContains(t, end.Err, "no heartbeat")
 	assert.Less(t, time.Since(start), 5*time.Second, "the watchdog, not the test timeout, must end the stream")
+}
+
+// TestStreamSurvivesAHeartbeatOnlyQuietStretch pins the watchdog's clock: a
+// stream that says nothing but heartbeats for longer than the idle timeout is
+// alive, and must not be declared dead. GitHub sends a comment at least every
+// fifteen seconds precisely so a client can tell a quiet stream from a broken
+// one; resetting the watchdog only on events would reconnect every quiet pull
+// request once a minute.
+func TestStreamSurvivesAHeartbeatOnlyQuietStretch(t *testing.T) {
+	s := newSSEServer(t)
+	s.streamHold = make(chan struct{})
+	s.heartbeat = 20 * time.Millisecond
+	t.Cleanup(func() { close(s.streamHold) })
+	c := testClient(t, s)
+	c.IdleTimeout = 200 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var end StreamEnd
+	var err error
+	go func() {
+		defer close(done)
+		end, err = c.Stream(ctx, s.URL+"/event-subscriptions/42/events", func(Event) {})
+	}()
+	// Four idle timeouts' worth of heartbeats only.
+	time.Sleep(800 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatalf("a heartbeating stream was declared dead after %v: end=%+v err=%v", 800*time.Millisecond, end, err)
+	default:
+	}
+	cancel()
+	<-done
+	require.NoError(t, err)
 }
 
 func TestStreamRefusesA403MidStream(t *testing.T) {

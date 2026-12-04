@@ -347,7 +347,11 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 		return StreamEnd{Outcome: OutcomeDropped}, newStatusError("open stream", resp, payload)
 	}
 
-	r := bufio.NewReader(resp.Body)
+	// The watchdog measures silence, and a heartbeat is the server's whole
+	// way of saying it is alive: reset it on every byte the stream sends, not
+	// on complete event frames, or a quiet pull request reconnects once per
+	// idle window forever.
+	r := bufio.NewReader(&touchReader{r: resp.Body, touch: touch})
 	for {
 		// Every byte the stream sends proves it alive. ReadRune-level
 		// touching would cost more than the timeout it buys; a frame or a
@@ -366,7 +370,6 @@ func (c *Client) Stream(ctx context.Context, eventsURL string, onEvent func(Even
 			}
 			return StreamEnd{Outcome: OutcomeDropped, Err: fmt.Errorf("event streams: read stream: %w", err)}, nil
 		}
-		touch()
 		switch frame.Event {
 		case "github.stream.end":
 			var end streamEnd
@@ -428,3 +431,19 @@ func IsStatus(err error, statuses ...int) bool {
 // IsDisabled reports whether err is GitHub's "Event Streams is not enabled
 // for this account" answer.
 func IsDisabled(err error) bool { return IsStatus(err, http.StatusForbidden) }
+
+// touchReader calls touch whenever the underlying reader produces bytes. It is
+// how the idle watchdog hears a heartbeat comment, which never becomes a
+// frame of its own.
+type touchReader struct {
+	r     io.Reader
+	touch func()
+}
+
+func (t *touchReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		t.touch()
+	}
+	return n, err
+}
