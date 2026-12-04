@@ -239,6 +239,13 @@ when a backend that cannot resume ended the watch), `connection_cause` (`closed`
 or `broken`) and `connection_since` in their event, so a consumer knows the
 target reading it holds stopped being refreshed, and why ([#246](https://github.com/elecnix/gh-monitor/issues/246)).
 
+Every update also carries an optional `backend` field naming the wake path that
+made the read behind it run: `event-streams`, `broker`, or `polling`. The daemon
+sets it, and it is the field that tells an event-driven update from one a timer
+produced. An external backend that cannot tell its own paths apart leaves it
+unset rather than claiming one; a daemon serving a watch through a sub-daemon
+stamps `broker` when the sub-daemon did not.
+
 The hello is where partial registration happens: `capabilities` and `kinds` are
 what the server claims, and `gh monitor` registers exactly that. Omit `kinds` to
 claim every kind — a strong claim, since everything will then be routed to you.
