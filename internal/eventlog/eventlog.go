@@ -95,7 +95,36 @@ const (
 	// stream ended at the proxy in front of the daemon or at the daemon
 	// itself; only the daemon's side can.
 	KindWatchEnd = "watch-end"
+	// KindBackendSwitch records one target moving between wake paths: a
+	// stream dropping and a lower backend taking the watch over, or the
+	// higher path recovering. It is the record behind the one line a watch
+	// prints when its backend changes.
+	KindBackendSwitch = "backend-switch"
 )
+
+// BackendSwitchRecord is one target's move between wake paths: from one
+// backend to another, and why. A daemon started detached has no stderr to
+// read, so without this record the move exists only in a log that scrolled
+// past.
+type BackendSwitchRecord struct {
+	// Kind names the record: KindBackendSwitch.
+	Kind string `json:"kind"`
+	// Target is the watch whose backend moved.
+	Target backend.Target `json:"target"`
+	// From and To are backend names: "event-streams", "broker", "polling".
+	From string `json:"from"`
+	To   string `json:"to"`
+	// Reason says why the move happened, in the words the switch line used.
+	Reason string `json:"reason,omitempty"`
+	// At is when the move was recorded.
+	At time.Time `json:"at"`
+}
+
+// NewBackendSwitchRecord builds the record of one target moving from backend
+// from to backend to.
+func NewBackendSwitchRecord(target backend.Target, from, to, reason string, at time.Time) BackendSwitchRecord {
+	return BackendSwitchRecord{Kind: KindBackendSwitch, Target: target, From: from, To: to, Reason: reason, At: at}
+}
 
 // FetchRecord is one hub fetch (issue #122): the target that was read, the
 // tier it was read at, and whether the read changed anything.

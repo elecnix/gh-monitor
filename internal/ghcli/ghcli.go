@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -331,6 +332,31 @@ func CurrentPR() (int, error) {
 		return 0, fmt.Errorf("gh pr view returned non-numeric number: %q", result)
 	}
 	return n, nil
+}
+
+// AuthToken returns the token gh uses for host, taken from GH_TOKEN or
+// GITHUB_TOKEN when set (the same precedence gh itself applies) and from `gh
+// auth token` otherwise. It never prints the token; callers put it in an
+// Authorization header and nowhere else.
+func AuthToken(host string) (string, error) {
+	for _, name := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			return v, nil
+		}
+	}
+	args := []string{"auth", "token"}
+	if h := strings.TrimSpace(host); h != "" && h != "github.com" {
+		args = append(args, "--hostname", h)
+	}
+	stdout, stderr, err := runGh(args, nil)
+	if err != nil {
+		return "", wrapError(err, stdout, stderr)
+	}
+	token := strings.TrimSpace(string(stdout))
+	if token == "" {
+		return "", fmt.Errorf("gh auth token returned an empty token")
+	}
+	return token, nil
 }
 
 // CurrentUser returns the authenticated user's login by delegating to

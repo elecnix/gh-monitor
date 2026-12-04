@@ -52,6 +52,20 @@ type Provider interface {
 // the two serving paths are told apart in a log (issue #122).
 const SourceHub = "hub"
 
+// The Update.Backend values: the wake path behind the fetch that produced an
+// update. Every watch is served by the first of them that works, in this
+// order, and falls back down the list when one stops working.
+const (
+	// BackendEventStreams is a fetch woken by GitHub Event Streams.
+	BackendEventStreams = "event-streams"
+	// BackendBroker is a fetch woken by a webhook broker, or an update a
+	// webhook-driven sub-daemon delivered.
+	BackendBroker = "broker"
+	// BackendPolling is a fetch the poll timer ran, or the first read of a
+	// watch.
+	BackendPolling = "polling"
+)
+
 // SourceFunc adapts a plain function to the Source interface.
 type SourceFunc func(ctx context.Context, t Target, opts WatchOptions) (<-chan Update, error)
 

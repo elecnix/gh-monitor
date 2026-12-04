@@ -353,6 +353,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr())
 	}
 	startBrokerTransport(ctx, cmd, h)
+	eventStreams := startEventStreams(ctx, cmd, h, evlog)
 	startUpgradeWatcher(ctx, cmd, socket, interval)
 	startSelfUpdate(ctx, cmd)
 
@@ -363,6 +364,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		coverage:        coverage,
 		interval:        interval,
 		safety:          prefs.CoveredSafetyInterval(daemonPrefs.CoveredSafetyInterval),
+		pref:            eventStreamsPreference{m: eventStreams},
 		handedOff:       &handedOff,
 		evlog:           evlog,
 		socket:          d.socket,
@@ -807,12 +809,16 @@ const handoffStopped = "handing the socket to its successor"
 // successor daemon take over mid-flight (issue #73), and — when sub-daemons
 // are configured — the registry that routes kinds to them (issue #88).
 type daemonServer struct {
-	hub       *hub.Hub
-	listener  net.Listener
-	routes    *mux.Registry
-	coverage  *mux.CoverageMap // per-repository coverage; nil without sub-daemons
-	interval  time.Duration    // the hub's polling cadence, quoted in first-poll messages
-	safety    time.Duration    // coveredSafetyInterval; 0 turns the safety fetch off
+	hub      *hub.Hub
+	listener net.Listener
+	routes   *mux.Registry
+	coverage *mux.CoverageMap // per-repository coverage; nil without sub-daemons
+	interval time.Duration    // the hub's polling cadence, quoted in first-poll messages
+	safety   time.Duration    // coveredSafetyInterval; 0 turns the safety fetch off
+	// pref is the router's wake-path preference: the hub serves a pull
+	// request when an Event Streams stream can carry it, and a sub-daemon
+	// otherwise.
+	pref      mux.Preference
 	handedOff *atomic.Bool
 	evlog     *eventlog.Writer // the daemon's event log; nil when it is off
 	shutdown  func(reason string)
@@ -839,6 +845,7 @@ func serveClient(ctx context.Context, srv *daemonServer, conn net.Conn) {
 		src = mux.RoutingSource{
 			Reg: srv.routes, Fallback: hubSource{hub: srv.hub},
 			SafetyInterval: srv.safety, HubInterval: srv.interval,
+			Pref:       srv.pref,
 			OnFailover: daemonFailoverObserver(srv.evlog),
 		}
 	}

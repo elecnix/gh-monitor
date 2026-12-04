@@ -51,6 +51,14 @@ type RoutingSource struct {
 	// HubInterval is the hub's polling cadence, quoted in the first-poll
 	// message of a watch the hub serves.
 	HubInterval time.Duration
+	// Pref, when set, decides whether the hub should serve a pull request
+	// before a sub-daemon does, and announces a change of mind. It is how
+	// Event Streams outranks a broker: the hub is where the daemon holds the
+	// event streams, and the sub-daemon is the broker path. A watch already
+	// routed by coverage moves when the answer changes; one routed by kind
+	// stays where the first answer put it until it ends, because moving a
+	// healthy stream serves nobody.
+	Pref Preference
 	// OnFailover observes every watch that falls back from a sub-daemon to
 	// the hub (issue #122). It is nil when nobody is watching.
 	//
@@ -59,6 +67,20 @@ type RoutingSource struct {
 	// it. A log that shows only delivered updates cannot say which watches
 	// gave that saving up, or how often.
 	OnFailover FailoverObserver
+}
+
+// Preference answers whether the hub should serve a watch a sub-daemon could
+// otherwise take. Prefer must not block — the router asks on its own
+// goroutine — and Changed returns a channel closed on the next change of
+// mind.
+type Preference interface {
+	Prefer(target backend.Target) bool
+	Changed() <-chan struct{}
+}
+
+// prefersHub reports whether the hub outranks a sub-daemon for this target.
+func (s RoutingSource) prefersHub(t backend.Target) bool {
+	return s.Pref != nil && s.Pref.Prefer(t)
 }
 
 // FailoverObserver is notified when a watch moves from a sub-daemon to the
@@ -77,11 +99,18 @@ type FailoverObserver func(target backend.Target, from, reason string, at time.T
 func (s RoutingSource) Watch(ctx context.Context, t backend.Target, opts backend.WatchOptions) (<-chan backend.Update, error) {
 	if s.Reg != nil && !opts.Once {
 		if s.Reg.routesByCoverage(t) {
+			// The coverage path re-asks the preference itself, so a watch
+			// placed on the hub by it can still move to the sub-daemon when
+			// the hub's own wake path stops working, and back.
 			ch := s.coverageWatch(ctx, t, opts)
 			if opts.Timeout > 0 {
 				ch = relayWithTimeout(ctx, ch, opts.Timeout)
 			}
 			return ch, nil
+		}
+		if s.prefersHub(t) {
+			// A higher-priority wake path serves this target from the hub.
+			return s.fallback(ctx, t, opts, "")
 		}
 	}
 	if s.Reg != nil {
@@ -304,6 +333,11 @@ func stampSource(ctx context.Context, in <-chan backend.Update, name string) <-c
 					return
 				}
 				u.Source = name
+				if u.Backend == "" {
+					// A sub-daemon is a webhook listener: an update it did
+					// not stamp was woken by the broker path.
+					u.Backend = backend.BackendBroker
+				}
 				select {
 				case out <- u:
 				case <-ctx.Done():

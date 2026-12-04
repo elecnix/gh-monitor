@@ -134,6 +134,16 @@ type Hub struct {
 	// that it looked and found nothing.
 	onFetch FetchObserver
 
+	// onWatch observes poller start and stop, which is how a per-target
+	// backend acquires and releases its own resources. Nil when nobody asks.
+	onWatch WatchObserver
+
+	// backendFor names the wake path that serves a target right now. The
+	// first poll of a watch is the fetch Subscribe runs on attach, which no
+	// event woke, so its updates would otherwise read as "polling" even when
+	// an event stream is already carrying the target. Nil reads as polling.
+	backendFor func(t backend.Target) string
+
 	// beforeAttach, when set, runs in Subscribe just before the consumer is
 	// attached to its poller. Tests use it to hold Subscribe at the point
 	// where a poller started too early would already have polled.
@@ -166,6 +176,53 @@ type Hub struct {
 	// brokerCoverage answers which repositories the wake path actually
 	// reaches. nil means "unknown", which covers nothing — see brokerCovers.
 	brokerCoverage BrokerCoverage
+}
+
+// WatchObserver is told when a poller starts and stops, with the identity the
+// poller serves. A backend that needs one stream per watched target — the
+// daemon's Event Streams manager holds one per pull request — keys its
+// resources off these edges; the hub is the only place that knows when a
+// target acquires and loses its last consumer.
+//
+// The observer runs on whichever goroutine started or stopped the poller, so
+// it must not block: the daemon's implementation only starts or cancels a
+// stream.
+type WatchObserver func(id resolver.Identity, watching bool)
+
+// BackendNamer names the wake path that serves a target at this moment — the
+// same value an update's Backend carries. The hub asks it when a watch
+// attaches, so the first poll names its backend: the fetch behind it is the
+// subscription's initial read, not an event, but it is the higher-priority
+// path that will serve everything after it.
+type BackendNamer func(t backend.Target) string
+
+// SetBackendNamer installs the namer used for a watch's first poll.
+func (h *Hub) SetBackendNamer(fn BackendNamer) {
+	h.mu.Lock()
+	h.backendFor = fn
+	h.mu.Unlock()
+}
+
+// servingBackend names the wake path a watch on t is served by, for the first
+// poll's stamp.
+func (h *Hub) servingBackend(t backend.Target) string {
+	h.mu.Lock()
+	fn := h.backendFor
+	h.mu.Unlock()
+	if fn != nil {
+		if name := fn(t); name != "" {
+			return name
+		}
+	}
+	return backend.BackendPolling
+}
+
+// SetWatchObserver installs the observer told when a poller starts and stops.
+// Pass nil to remove it. Call before the first Subscribe to see every edge.
+func (h *Hub) SetWatchObserver(fn WatchObserver) {
+	h.mu.Lock()
+	h.onWatch = fn
+	h.mu.Unlock()
 }
 
 // FetchObserver is notified after every fetch the hub performs (issue #122).
@@ -364,7 +421,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		handle:     traits.consumer(h, ro, opts),
 		cursorOf:   traits.cursorOf,
 		snapOpts:   snapOpts,
-		snapshotCh: make(chan any, 1),
+		snapshotCh: make(chan snapshot, 1),
 		notifCh:    make(chan backend.Update, 4),
 		out:        make(chan backend.Update, 16),
 		done:       make(chan struct{}),
@@ -443,7 +500,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	}
 	if p.latest != nil && !callerBaselineWon {
 		select {
-		case sub.snapshotCh <- p.latest:
+		case sub.snapshotCh <- snapshot{raw: p.latest, via: p.via}:
 		default:
 		}
 	}
@@ -459,6 +516,12 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	// to 300s). That is exactly the blindness the degraded broadcast exists to
 	// announce.
 	if start {
+		h.mu.Lock()
+		obs := h.onWatch
+		h.mu.Unlock()
+		if obs != nil {
+			obs(identity, true)
+		}
 		go p.run()
 	}
 
@@ -504,6 +567,38 @@ func (h *Hub) Refresh(id resolver.Identity) error {
 	return nil
 }
 
+// RefreshVia is Refresh, recording on every update the fetch produces that
+// the named backend's event asked for it. It is how an Event Streams event
+// and a broker event each stamp the updates they wake, so a log can say which
+// backend served each one.
+func (h *Hub) RefreshVia(via string, id resolver.Identity) error {
+	key := keyOf(id)
+	h.mu.Lock()
+	p := h.pollers[key]
+	h.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	p.requestFetch(via)
+	return nil
+}
+
+// requestFetch queues a wake that names the backend asking for it. A wake
+// already queued loses to the first one: the poller records that backend
+// before it fetches, and a second wake arriving before the fetch starts
+// would race the record for no benefit — one fetch serves both.
+func (p *poller) requestFetch(via string) {
+	p.mu.Lock()
+	if p.pendingVia == "" {
+		p.pendingVia = via
+	}
+	p.mu.Unlock()
+	select {
+	case p.wake <- struct{}{}:
+	default:
+	}
+}
+
 // RefreshPR is Refresh restricted (by name) to pull-request identities.
 func (h *Hub) RefreshPR(id resolver.Identity) error { return h.Refresh(id) }
 
@@ -516,7 +611,11 @@ func (h *Hub) RefreshPR(id resolver.Identity) error { return h.Refresh(id) }
 // cheaper than the polling this transport replaces, and it stays
 // authoritative: nothing is inferred from the fact the event fired, only that
 // a fetch should run now instead of waiting for the next tick.
-func (h *Hub) RefreshRepo(owner, repo string) {
+func (h *Hub) RefreshRepo(owner, repo string) { h.RefreshRepoVia("", owner, repo) }
+
+// RefreshRepoVia is RefreshRepo naming the backend whose event asked for the
+// read, so the updates it wakes are stamped with it.
+func (h *Hub) RefreshRepoVia(via, owner, repo string) {
 	h.mu.Lock()
 	var keys []pollerKey
 	for k := range h.pollers {
@@ -526,7 +625,7 @@ func (h *Hub) RefreshRepo(owner, repo string) {
 	}
 	h.mu.Unlock()
 	for _, k := range keys {
-		_ = h.Refresh(resolver.Identity{
+		_ = h.RefreshVia(via, resolver.Identity{
 			Owner: k.owner, Repo: k.repo, Target: string(k.kind),
 			Number: k.number, Ref: k.ref, CommitSHA: k.sha, RunID: k.runID,
 		})
@@ -623,11 +722,13 @@ func (h *Hub) Once(ctx context.Context, t backend.Target, opts backend.WatchOpti
 		distill := traits.distill(t, opts)
 		handle := traits.consumer(h, ro, opts)
 		cursorOf := traits.cursorOf
+		via := h.servingBackend(t)
 		emit := func(u backend.Update) {
 			if cursorOf != nil {
 				u.Cursor = cursorOf(raw)
 			}
 			u.Source = backend.SourceHub
+			u.Backend = via
 			select {
 			case out <- u:
 			case <-ctx.Done():
@@ -681,6 +782,12 @@ func (h *Hub) brokerCovers(owner, repo string) bool {
 	h.brokerMu.RUnlock()
 	return healthy && coverage != nil && coverage.Covers(owner, repo)
 }
+
+// BrokerCovers reports whether the broker wake path is currently answering
+// for a repository: its transport healthy and its coverage vouching for that
+// repository. A frontend that falls back from another wake path uses it to
+// say whether the broker or plain polling now serves a watch.
+func (h *Hub) BrokerCovers(owner, repo string) bool { return h.brokerCovers(owner, repo) }
 
 // SetBrokerHealth records the broker transport's connection state and, on
 // every transition, broadcasts a loud notice to every active subscriber
@@ -813,10 +920,15 @@ func (h *Hub) detach(key pollerKey, p *poller, s *sub) {
 	}
 	p.stop()
 	h.mu.Lock()
-	if cur := h.pollers[key]; cur == p {
+	removed := h.pollers[key] == p
+	if removed {
 		delete(h.pollers, key)
 	}
+	obs := h.onWatch
 	h.mu.Unlock()
+	if removed && obs != nil {
+		obs(p.identity, false)
+	}
 }
 
 // stashResume records a watcher's baseline under its ResumeID, so a watcher
@@ -1309,9 +1421,24 @@ type poller struct {
 	// comes back; it never builds one itself.
 	degradation *degradation
 
+	// via is the backend whose wake caused the fetch in flight, recorded
+	// before it starts so the fan-out can stamp it on every update it
+	// produces. Guarded by mu.
+	via string
+	// pendingVia is the backend named by a wake that has not been fetched
+	// yet. run consumes it when it starts the fetch. Guarded by mu.
+	pendingVia string
+
 	wake  chan struct{}
 	stopc chan struct{}
 	once  sync.Once
+}
+
+// snapshot is one fetched payload with the wake path that made the fetch run,
+// so the consumer can say which backend served each update it derives.
+type snapshot struct {
+	raw any
+	via string
 }
 
 // runPollInterval is the base cadence of a workflow-run poller (issue #121).
@@ -1325,12 +1452,19 @@ func newPoller(h *Hub, id resolver.Identity, interval time.Duration) *poller {
 		interval = runPollInterval
 	}
 	return &poller{
-		hub:         h,
-		identity:    id,
-		key:         key,
-		traits:      traitsFor(key.kind),
-		interval:    interval,
-		budget:      h.budget,
+		hub:      h,
+		identity: id,
+		key:      key,
+		traits:   traitsFor(key.kind),
+		interval: interval,
+		budget:   h.budget,
+		// A poller starts at the full tier, and its subscribers start with
+		// it: a zero-valued tier reads as TierStatus, whose shed surfaces
+		// would make every fresh watch report comments and review threads as
+		// shed when nothing was. run() re-states it before the first fetch;
+		// it is set here so a subscriber that attaches before run starts
+		// reads the tier the first fetch will actually run at.
+		tier:        monitor.TierFull,
 		degradation: newDegradation(key.kind),
 		subs:        make(map[*sub]struct{}),
 		wake:        make(chan struct{}, 1),
@@ -1380,7 +1514,10 @@ func (p *poller) run() {
 	p.mu.Lock()
 	p.tier = monitor.TierFull
 	p.mu.Unlock()
-	p.fetchOnce()
+	// The first fetch is the watch's first poll. It is not itself event-driven,
+	// but it is the read the serving path's catch-up owes it, so it is stamped
+	// with that path rather than with the schedule.
+	p.fetchWithVia(p.hub.servingBackend(monitor.TargetOf(p.identity)))
 	delay := p.nextDelay()
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -1401,11 +1538,14 @@ func (p *poller) run() {
 		case <-p.wake:
 			// A fresh subscriber wants the current state promptly; drop any
 			// accumulated idle backoff so it gets one now, then a normal
-			// cadence.
+			// cadence. A wake that named a backend fetches on its behalf;
+			// any other wake is the schedule catching up.
 			p.mu.Lock()
 			p.noChange = 0
+			via := p.pendingVia
+			p.pendingVia = ""
 			p.mu.Unlock()
-			p.fetchOnce()
+			p.fetchWithVia(via)
 			delay = p.nextDelay()
 			timer.Reset(delay)
 		}
@@ -1620,7 +1760,19 @@ func (p *poller) stop() {
 // non-blocking: a consumer that has not drained its previous snapshot drops
 // the intermediate one — acceptable for a polling monitor, which only ever
 // observes states at poll boundaries anyway.
-func (p *poller) fetchOnce() {
+func (p *poller) fetchOnce() { p.fetchWithVia(backend.BackendPolling) }
+
+// fetchVia runs one fetch, recording the wake path that caused it so every
+// update the fetch produces says which backend served it. A caller with no
+// particular wake path — a timer tick, the first read of a watch — names
+// polling, which is what the schedule itself is.
+func (p *poller) fetchWithVia(via string) {
+	if via == "" {
+		via = backend.BackendPolling
+	}
+	p.mu.Lock()
+	p.via = via
+	p.mu.Unlock()
 	p.hub.mu.Lock()
 	fetch := p.hub.fetch
 	p.hub.mu.Unlock()
@@ -1643,7 +1795,7 @@ func (p *poller) fetchOnce() {
 	// without making it.
 	if p.canUseREST() {
 		if resetAt, exhausted := p.budget.GraphQLExhausted(p.identity.Host, time.Now()); exhausted {
-			p.fetchViaREST(ctx, resetAt)
+			p.fetchViaREST(ctx, resetAt, via)
 			return
 		}
 	}
@@ -1675,7 +1827,10 @@ func (p *poller) fetchOnce() {
 		}
 		if err != nil && monitor.IsRateLimitError(err) && p.canUseREST() {
 			resetAt, _ := p.budget.GraphQLExhausted(p.identity.Host, time.Now())
-			p.fetchViaREST(ctx, resetAt)
+			p.mu.Lock()
+			via := p.via
+			p.mu.Unlock()
+			p.fetchViaREST(ctx, resetAt, via)
 			return
 		}
 		if err != nil || curr == nil {
@@ -1736,7 +1891,7 @@ func (p *poller) inRESTMode() bool {
 // TierStatus GraphQL fetch: comments, review threads, reviews and annotations
 // keep their last-known values and read as shed. The first REST read after
 // GraphQL mode says so, with the reset time when the headers gave one.
-func (p *poller) fetchViaREST(ctx context.Context, resetAt time.Time) {
+func (p *poller) fetchViaREST(ctx context.Context, resetAt time.Time, via string) {
 	p.mu.Lock()
 	prev := p.latest
 	p.mu.Unlock()
@@ -1764,6 +1919,9 @@ func (p *poller) fetchViaREST(ctx context.Context, resetAt time.Time) {
 	}
 	// A REST read sees what a TierStatus GraphQL read sees: state, merge,
 	// head commit and check outcomes, with the rest shed.
+	p.mu.Lock()
+	p.via = via
+	p.mu.Unlock()
 	p.deliver(curr, monitor.TierStatus)
 }
 
@@ -1883,9 +2041,10 @@ func (p *poller) deliver(curr any, tier monitor.QueryTier) {
 		p.noChange++
 	}
 	p.latest = curr
+	snap := snapshot{raw: curr, via: p.via}
 	for s := range p.subs {
 		select {
-		case s.snapshotCh <- curr:
+		case s.snapshotCh <- snap:
 		default:
 		}
 	}
@@ -2017,7 +2176,7 @@ type sub struct {
 	handle     consumerHandle
 	cursorOf   func(raw any) string
 	snapOpts   monitor.SnapshotOptions
-	snapshotCh chan any
+	snapshotCh chan snapshot
 	notifCh    chan backend.Update
 	out        chan backend.Update
 	done       chan struct{}
@@ -2048,16 +2207,20 @@ func (s *sub) setSnapOpts(change func(*monitor.SnapshotOptions)) {
 func (s *sub) loop() {
 	for {
 		select {
-		case raw, ok := <-s.snapshotCh:
+		case snap, ok := <-s.snapshotCh:
 			if !ok {
 				close(s.out)
 				return
 			}
+			raw := snap.raw
 			emit := func(u backend.Update) {
-				// Every update this hub delivers was paid for with a poll
+				// Every update this hub delivers was paid for with a fetch
 				// (issue #122): the source says so, so a log can tell a
-				// hub-served update from one a sub-daemon delivered.
+				// hub-served update from one a sub-daemon delivered. The
+				// backend says why that fetch ran — a timer tick, a broker
+				// wake, or an Event Streams event.
 				u.Source = backend.SourceHub
+				u.Backend = snap.via
 				select {
 				case s.out <- u:
 				case <-s.done:

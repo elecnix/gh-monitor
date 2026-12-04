@@ -1,0 +1,165 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/elecnix/gh-monitor/backend"
+	"github.com/elecnix/gh-monitor/internal/eventstream"
+	"github.com/elecnix/gh-monitor/internal/hub"
+	"github.com/elecnix/gh-monitor/internal/monitor"
+	"github.com/elecnix/gh-monitor/internal/resolver"
+)
+
+// stubEventAPI is a scripted Event Streams API: the probe succeeds, every
+// subscription succeeds, and each stream plays the events it was handed and
+// then holds until the watch ends. It is the cmd-level counterpart of
+// eventstream's fakeAPI, because the wiring under test is here.
+type stubEventAPI struct {
+	mu      sync.Mutex
+	probes  int
+	deliver func(eventstream.Event)
+	// onStream is called once the stream is open, with a deliver function
+	// that plays an event to the manager, so a test controls the timing.
+	onStream func(deliver func(eventstream.Event))
+}
+
+func newStubEventAPI() *stubEventAPI { return &stubEventAPI{} }
+
+func (s *stubEventAPI) Probe(context.Context) error {
+	s.mu.Lock()
+	s.probes++
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *stubEventAPI) Subscribe(context.Context, string, string, int) (eventstream.Subscription, error) {
+	return eventstream.Subscription{
+		ID:        json.RawMessage("1"),
+		EventsURL: "https://api.github.com/event-subscriptions/1/events",
+	}, nil
+}
+
+func (s *stubEventAPI) Delete(context.Context, string) error { return nil }
+
+func (s *stubEventAPI) Stream(ctx context.Context, _ string, onEvent func(eventstream.Event)) (eventstream.StreamEnd, error) {
+	s.mu.Lock()
+	hook := s.onStream
+	s.mu.Unlock()
+	if hook != nil {
+		hook(func(ev eventstream.Event) { onEvent(ev) })
+	}
+	<-ctx.Done()
+	return eventstream.StreamEnd{}, nil
+}
+
+// TestEventStreamsWiringServesAPRWatchFromTheHub is the daemon-level proof of
+// the chain's first link: with Event Streams available, a watched pull
+// request gets a stream, an event on it wakes the hub's fetch, and the updates
+// that fetch produces carry the event-streams backend. The watch's first poll
+// names it too, because that is the path serving the watch.
+func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
+	api := newStubEventAPI()
+	var fetched atomic.Int32
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		fetched.Add(1)
+		return &monitor.PullRequest{State: "OPEN", Commits: monitor.CommitNodes{Nodes: []monitor.Commit{{
+			Commit: monitor.CommitDetails{Oid: "aaaaaaa", CheckSuites: monitor.SuiteNodes{Nodes: []monitor.CheckSuite{{
+				Status: "COMPLETED", Conclusion: "SUCCESS", App: monitor.AppInfo{Name: "CI"},
+			}}}},
+		}}}}, nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+
+	api.onStream = func(deliver func(eventstream.Event)) {
+		api.mu.Lock()
+		api.deliver = deliver
+		api.mu.Unlock()
+	}
+	m := newEventStreamsManager(eventstream.ModeAuto, api, h, nil)
+	// A disabled account would park every watcher; this one has the preview.
+	m.Verdict.Record(eventstream.StatusEnabled, "")
+	// The first event after an open is the test's, not the catch-up's.
+	m.GraceAfterOpen = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	wireEventStreams(ctx, m, h)
+
+	target := backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7, Host: "github.com"}
+	ch, cancelSub := h.SubscribePR(ctx, target, backend.WatchOptions{})
+	t.Cleanup(cancelSub)
+
+	var updates []backend.Update
+	var mu sync.Mutex
+	go func() {
+		for u := range ch {
+			mu.Lock()
+			updates = append(updates, u)
+			mu.Unlock()
+		}
+	}()
+	snapshot := func() []backend.Update {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]backend.Update(nil), updates...)
+	}
+	eventuallyTest(t, "the watch's first poll and its stream", func() bool {
+		return len(snapshot()) >= 1 && m.Serving(eventstream.Ref{Host: "github.com", Owner: "o", Repo: "r", Number: 7})
+	})
+	if got := snapshot()[0].Backend; got != backend.BackendEventStreams {
+		t.Fatalf("the first poll must name the path serving the watch; got backend %q", got)
+	}
+
+	// An event on the stream wakes one fetch, and its update says so.
+	before := fetched.Load()
+	api.mu.Lock()
+	deliver := api.deliver
+	api.mu.Unlock()
+	deliver(eventstream.Event{Type: "com.github.pull_request.check_suite.status.changed.v1"})
+	eventuallyTest(t, "the event to wake a fetch", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, u := range updates {
+			if u.Backend == backend.BackendEventStreams && u.Event.Type != backend.EventFirstPoll {
+				return true
+			}
+		}
+		return false
+	})
+	eventuallyTest(t, "the event's fetch to complete", func() bool {
+		return fetched.Load() > before
+	})
+}
+
+// eventuallyTest polls cond until it holds, failing after a generous timeout.
+func eventuallyTest(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for: %s", what)
+}
+
+// TestEventStreamsOffDisablesTheBackend pins the override: GH_MONITOR_EVENT_STREAMS=off
+// must not even start a manager, so no probe and no stream is ever made.
+func TestEventStreamsOffDisablesTheBackend(t *testing.T) {
+	t.Setenv(eventstream.EnvMode, "off")
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return &monitor.PullRequest{}, nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+	root := newRootCommand()
+	root.SetErr(io.Discard)
+	if m := startEventStreams(context.Background(), root, h, nil); m != nil {
+		t.Fatal("GH_MONITOR_EVENT_STREAMS=off must disable the event streams backend")
+	}
+}
