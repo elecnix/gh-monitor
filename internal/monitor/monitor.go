@@ -221,6 +221,32 @@ func (pr *PullRequest) ExtraGraphQLPoints() float64 {
 	return float64(pr.threadPages + pr.suitePages)
 }
 
+// suitePageRecorder is what a fetch counts its older-suite pages on: a pull
+// request, or the ref/commit response that carries the same read. Every
+// target kind that pages check suites implements it, so the pacer hears about
+// the pages whichever kind it polls.
+type suitePageRecorder interface {
+	RecordSuitePages(pages int)
+}
+
+// ExtraGraphQLPoints returns the GraphQL points a ref fetch spent beyond its
+// tier's base poll cost: the older check-suite pages it read.
+func (r *RefQueryResponse) ExtraGraphQLPoints() float64 {
+	if r == nil {
+		return 0
+	}
+	return float64(r.suitePages)
+}
+
+// ExtraGraphQLPoints returns the GraphQL points a commit fetch spent beyond
+// its tier's base poll cost: the older check-suite pages it read.
+func (r *CommitQueryResponse) ExtraGraphQLPoints() float64 {
+	if r == nil {
+		return 0
+	}
+	return float64(r.suitePages)
+}
+
 type CommentNodes struct {
 	Nodes []Comment `json:"nodes"`
 }
@@ -593,12 +619,12 @@ const maxOlderSuitePages = 9
 // oldest ones, and a single-page read called that head truncated forever:
 // the verdict could not go green, and a watch on it never reported.
 //
-// Each older page is its own query of about one point. pr, when not nil,
+// Each older page is its own query of about one point. rec, when not nil,
 // records how many pages were read so the pacer can spend them. A page that
 // cannot be read fails the fetch, because a shorter list would read as a
 // complete payload; so do a page that reports more pages yet but no cursor to
 // continue from, and a cursor that does not advance.
-func (s *Service) fillOlderSuites(owner, repo, oid string, suites *SuiteNodes, pr *PullRequest, tier QueryTier) error {
+func (s *Service) fillOlderSuites(owner, repo, oid string, suites *SuiteNodes, rec suitePageRecorder, tier QueryTier) error {
 	page := suites
 	read := 0
 	for page.PageInfo.HasPreviousPage && read < maxOlderSuitePages {
@@ -627,8 +653,8 @@ func (s *Service) fillOlderSuites(owner, repo, oid string, suites *SuiteNodes, p
 		if older.PageInfo.StartCursor == before {
 			return fmt.Errorf("check suites: cursor %q did not advance", before)
 		}
-		if pr != nil {
-			pr.RecordSuitePages(1)
+		if rec != nil {
+			rec.RecordSuitePages(1)
 		}
 		read++
 		suites.Nodes = append(older.Nodes, suites.Nodes...)
@@ -646,7 +672,16 @@ type RefQueryResponse struct {
 	Repository struct {
 		Ref *RefTarget `json:"ref"`
 	} `json:"repository"`
+
+	// suitePages is the number of follow-up queries the fetch spent reading
+	// check suites older than the newest 50. It is what the read cost, and
+	// the pacer spends it (ExtraGraphQLPoints).
+	suitePages int
 }
+
+// RecordSuitePages records the follow-up queries a fetch spent reading
+// check suites older than the newest 50.
+func (r *RefQueryResponse) RecordSuitePages(pages int) { r.suitePages += pages }
 
 // RefTarget holds the tip commit of a ref.
 type RefTarget struct {
@@ -664,7 +699,16 @@ type CommitQueryResponse struct {
 	Repository struct {
 		Object *CommitObject `json:"object"`
 	} `json:"repository"`
+
+	// suitePages is the number of follow-up queries the fetch spent reading
+	// check suites older than the newest 50. It is what the read cost, and
+	// the pacer spends it (ExtraGraphQLPoints).
+	suitePages int
 }
+
+// RecordSuitePages records the follow-up queries a fetch spent reading
+// check suites older than the newest 50.
+func (r *CommitQueryResponse) RecordSuitePages(pages int) { r.suitePages += pages }
 
 // CommitObject is the commit returned by repository.object.
 type CommitObject struct {
@@ -695,7 +739,7 @@ func (s *Service) FetchRefWithTier(owner, repo, ref string, tier QueryTier) (*Re
 	if result.Repository.Ref == nil {
 		return nil, fmt.Errorf("ref not found or not accessible")
 	}
-	if err := s.fillOlderSuites(owner, repo, result.Repository.Ref.Target.Oid, &result.Repository.Ref.Target.CheckSuites, nil, tier); err != nil {
+	if err := s.fillOlderSuites(owner, repo, result.Repository.Ref.Target.Oid, &result.Repository.Ref.Target.CheckSuites, &result, tier); err != nil {
 		return nil, err
 	}
 	if tier.HasAnnotations() {
@@ -726,7 +770,7 @@ func (s *Service) FetchCommitWithTier(owner, repo, sha string, tier QueryTier) (
 	if result.Repository.Object == nil {
 		return nil, fmt.Errorf("commit not found or not accessible")
 	}
-	if err := s.fillOlderSuites(owner, repo, result.Repository.Object.Oid, &result.Repository.Object.CheckSuites, nil, tier); err != nil {
+	if err := s.fillOlderSuites(owner, repo, result.Repository.Object.Oid, &result.Repository.Object.CheckSuites, &result, tier); err != nil {
 		return nil, err
 	}
 	if tier.HasAnnotations() {

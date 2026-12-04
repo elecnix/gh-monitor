@@ -329,6 +329,12 @@ func renderNotificationPR(opts RunOptions, status *PRStatus, typ string, ev Even
 	if status != nil {
 		ev = withGreenEvidence(ev, status.SuccessfulChecks, status.LastCommit)
 	}
+	// A green that arrives without the reason, such as one from a backend
+	// built before it, is still a green over a truncated payload when its
+	// status says so. Rendering it as verified would hide the truncation.
+	if ev.Type == EventCIAllGreen && ev.Unverified == "" && status != nil && status.TruncatedSuites {
+		ev.Unverified = GreenUnverifiedTruncated
+	}
 	vars := buildVarsPR(opts.Identity, status, ev, opts.Interval)
 	vars["checksReadAt"] = opts.now().UTC().Format(time.RFC3339)
 	msg := prefs.Interpolate(opts.Prefs.Templates[typ], vars)

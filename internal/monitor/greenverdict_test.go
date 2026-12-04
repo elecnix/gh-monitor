@@ -300,3 +300,17 @@ func TestGreenVerdict_ARequiredCheckInTheUnreadPartDoesNotHoldTheVerdictBack(t *
 	require.Contains(t, complete.AwaitingChecks, "required-build")
 	assert.False(t, ciAllGreen(complete), "an absent required check on a complete read still withholds the green")
 }
+
+// TestGreenVerdict_AGreenWithoutTheReasonOverATruncatedStatusRendersUnverified:
+// a green event that arrives without the truncation reason, such as one from a
+// backend built before it, is still a green over a truncated payload when its
+// status says so. It must not render as a verified green.
+func TestGreenVerdict_AGreenWithoutTheReasonOverATruncatedStatusRendersUnverified(t *testing.T) {
+	status := Snapshot(mkTruncatedGreenPR("head1"), SnapshotOptions{})
+	ev := Event{Type: EventCIAllGreen, PassedChecks: []string{"build"}}
+
+	opts := greenOpts()
+	n := Render(opts.update(status, ev), prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "truncated")
+}

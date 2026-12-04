@@ -246,3 +246,20 @@ func TestSuitePaging_TheOlderPageAsksForTheSameSuiteShape(t *testing.T) {
 		assert.Regexp(t, `checkRuns\(last: 50\) \{\s*totalCount`, q, "the run count is read, so a suite with more runs than one page is detectable")
 	}
 }
+
+// TestSuitePaging_RefAndCommitPagesReachThePacer: the ref and commit reads
+// page older suites too, and their follow-up pages must reach the pacer the
+// same way a pull request's do, or a ref watch on a big tip is planned as a
+// one-point poll while costing several.
+func TestSuitePaging_RefAndCommitPagesReachThePacer(t *testing.T) {
+	srv := newSuiteServer(150) // the newest 50 and two older pages
+	svc := &Service{API: srv.api()}
+
+	ref, err := svc.FetchRefWithTier("o", "r", "refs/heads/main", TierNoAnnotations)
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, ref.ExtraGraphQLPoints())
+
+	commit, err := svc.FetchCommitWithTier("o", "r", srv.oid, TierNoAnnotations)
+	require.NoError(t, err)
+	assert.Equal(t, 2.0, commit.ExtraGraphQLPoints())
+}
