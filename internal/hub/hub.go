@@ -319,6 +319,16 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	key := keyOf(identity)
 	traits := traitsFor(key.kind)
 
+	// A caller's baseline is the watcher's last known state, at least the head
+	// sha. One that carries no observation (a status of another shape, or an
+	// empty one) is not a baseline: restoring it would diff the next fetch
+	// against an empty status and report the target's whole state as changed,
+	// including a new commit for an unchanged head. The watch starts fresh
+	// instead, and its first poll is not an event.
+	if opts.Baseline != "" && !baselineObserved(key.kind, opts.Baseline) {
+		opts.Baseline = ""
+	}
+
 	h.mu.Lock()
 	p := h.pollers[key]
 	if p == nil {
@@ -372,17 +382,28 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	if opts.ResumeID != "" {
 		// takeResume locks h.mu itself: several watchers reconnecting at once
 		// after a handoff is the normal case, and an unsynchronised delete is a
-		// fatal map race that takes the whole daemon down.
+		// fatal map race that takes the whole daemon down. It also drops the
+		// stash either way: whichever baseline wins below is the one a later
+		// reconnect must resume from.
 		raw, claimed := h.takeResume(opts.ResumeID)
-		if claimed && len(raw) > 0 {
+		switch {
+		case opts.Baseline != "":
+			// The caller's baseline is the watcher's last known state, and a
+			// watch served through another path (the covered sub-daemon) sees
+			// states this daemon's stash never did. Restoring the older stash
+			// over it would report what the watcher already saw as new, the
+			// false new-commit of the 2026-12-04 handoff. Seat the newer
+			// baseline so the next bare reconnect resumes from it too.
+			h.stashResumeAs(sub, json.RawMessage(opts.Baseline))
+		case claimed && len(raw) > 0:
 			st := newStatusForKind(key.kind)
-			if err := json.Unmarshal(raw, st); err == nil {
+			if err := json.Unmarshal(raw, st); err == nil && statusObserved(st) {
 				sub.handle.restore(st)
+				// The claimant owns the ID from here: re-seat the baseline it
+				// claimed under this subscription's sequence, so a late stash
+				// from the image this one replaced cannot win (issue #216).
+				h.stashResumeAs(sub, raw)
 			}
-			// The claimant owns the ID from here: re-seat the baseline it
-			// claimed under this subscription's sequence, so a late stash
-			// from the image this one replaced cannot win (issue #216).
-			h.stashResumeAs(sub, raw)
 		}
 	}
 	go sub.loop()
@@ -933,6 +954,34 @@ func newStatusForKind(kind backend.Kind) backend.Status {
 	default:
 		return &monitor.PRStatus{}
 	}
+}
+
+// statusObserved reports whether a decoded baseline carries an observation of
+// the target: its identifying state is set. A status that decoded but observed
+// nothing is not a baseline; restoring it would diff the next fetch against an
+// empty status and report the whole target as changed (the false new-commit
+// after the 2026-12-04 handoff). Kinds whose status carries no head keep their
+// previous behaviour.
+func statusObserved(st backend.Status) bool {
+	switch v := st.(type) {
+	case *monitor.PRStatus:
+		return v.LastCommit.Oid != ""
+	case *monitor.RefStatus:
+		return v.Oid != ""
+	default:
+		return true
+	}
+}
+
+// baselineObserved decodes a caller-supplied baseline for kind and reports
+// whether it carries an observation. A baseline this build cannot decode is
+// not one it can resume from.
+func baselineObserved(kind backend.Kind, baseline string) bool {
+	st := newStatusForKind(kind)
+	if err := json.Unmarshal([]byte(baseline), st); err != nil {
+		return false
+	}
+	return statusObserved(st)
 }
 
 // zeroFetched returns a zero value of whatever a fetch for this kind
