@@ -1622,11 +1622,12 @@ func (p *poller) fetchOnce() {
 	p.leaveRESTMode(tier)
 	// The poll's cost is its tier's base plus whatever the read spent beyond
 	// it — the follow-up pages that read review threads older than the newest
-	// 25 (issue #252). Recorded so the pacer plans for this poller's real
-	// spend, and spent so it is not counted as another consumer's.
+	// 25 (issue #252), or check suites older than the newest 50, whichever
+	// kind this poller watches. Recorded so the pacer plans for this poller's
+	// real spend, and spent so it is not counted as another consumer's.
 	var extra float64
-	if pr, ok := curr.(*monitor.PullRequest); ok {
-		extra = pr.ExtraGraphQLPoints()
+	if e, ok := curr.(interface{ ExtraGraphQLPoints() float64 }); ok {
+		extra = e.ExtraGraphQLPoints()
 	}
 	p.lastCost.Store(math.Float64bits(p.budget.PollCost(tier) + extra))
 	p.budget.SpendPoints(extra)

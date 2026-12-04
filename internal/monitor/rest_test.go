@@ -231,8 +231,9 @@ func TestFetchPRViaREST_FailingRunlessSuiteFails(t *testing.T) {
 }
 
 // TestFetchPRViaREST_TruncatedRunsMarkTheSnapshot: when the read stops at its
-// page cap with runs still unread, the snapshot says it is truncated, so
-// ciAllGreen refuses to report green on it.
+// page cap with runs still unread, the snapshot says it is truncated. The
+// verdict is still reported as green, flagged unverified, because withholding
+// it left a watch on such a commit silent forever.
 func TestFetchPRViaREST_TruncatedRunsMarkTheSnapshot(t *testing.T) {
 	runs := make([]map[string]any, 0, 600)
 	for i := 0; i < 600; i++ {
@@ -244,7 +245,7 @@ func TestFetchPRViaREST_TruncatedRunsMarkTheSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	st := Snapshot(pr, SnapshotOptions{})
 	assert.True(t, st.TruncatedSuites, "500 of 600 runs read is an incomplete payload")
-	assert.False(t, ciAllGreen(st))
+	assert.True(t, ciAllGreen(st), "green as far as the read went, and reported unverified, not withheld")
 }
 
 // TestFetchPRViaREST_StartupFailureNamesTheWorkflow: the elecnix/your-attention

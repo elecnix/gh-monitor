@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"syscall"
@@ -587,4 +588,72 @@ func TestMonitorWithoutUntilPrintsEveryBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"first-poll", "ci-all-green", "new-general-comments", "new-unresolved-threads"},
 		notificationTypes(t, out))
+}
+
+// TestMonitorUntilTruncatedSuiteListStillExitsZero: a head commit with more
+// check suites than one page holds used to leave every read truncated, so a
+// --until ci-all-green watch on it never exited. The read now pages to its
+// cap, and what still goes unread past the cap is reported as a
+// ci-all-green flagged green_unverified rather than withheld.
+func TestMonitorUntilTruncatedSuiteListStillExitsZero(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("GH_HOST", "")
+	originalFactory := apiClientFactory
+	defer func() { apiClientFactory = originalFactory }()
+
+	// 600 green suites on the head: the newest 50 in the snapshot query, and
+	// nine older pages of 50 before the cap, which leaves 100 unread.
+	const total = 600
+	fake := &commandFakeAPI{graphqlFunc: func(query string, variables map[string]interface{}, result interface{}) error {
+		end := total
+		if before, ok := variables["before"].(string); ok && before != "" {
+			_, _ = fmt.Sscanf(before, "cursor-%d", &end)
+		}
+		start := max(0, end-50)
+		nodes := make([]interface{}, 0, end-start)
+		for i := start; i < end; i++ {
+			nodes = append(nodes, obj{
+				"status": "COMPLETED", "conclusion": "SUCCESS",
+				"app": obj{"name": "CI", "slug": "ci"},
+				"checkRuns": obj{"nodes": []interface{}{obj{
+					"name": fmt.Sprintf("job-%03d", i), "status": "COMPLETED", "conclusion": "SUCCESS",
+				}}},
+			})
+		}
+		commit := obj{
+			"oid": "abcdef1234", "messageHeadline": "headline",
+			"checkSuites": obj{
+				"totalCount": total,
+				"nodes":      nodes,
+				"pageInfo":   obj{"hasPreviousPage": start > 0, "startCursor": fmt.Sprintf("cursor-%d", start)},
+			},
+		}
+		if strings.Contains(query, "MonitorSuitesPage") {
+			return assignJSON(result, obj{"repository": obj{"object": commit}})
+		}
+		return assignJSON(result, obj{"repository": obj{"pullRequest": obj{
+			"state": "OPEN", "mergeable": "MERGEABLE",
+			"commits": obj{"nodes": []interface{}{obj{"commit": commit}}},
+		}}})
+	}}
+	apiClientFactory = func(string) ghcli.API { return fake }
+
+	root := newRootCommand()
+	stdout := &bytes.Buffer{}
+	root.SetOut(stdout)
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"7", "-R", "o/r", "--once", "--until", "ci-all-green"})
+	require.NoError(t, root.Execute(), "the truncated green must satisfy --until, not leave the watch waiting")
+
+	var green map[string]interface{}
+	for _, ln := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		var n map[string]interface{}
+		require.NoError(t, json.Unmarshal([]byte(ln), &n))
+		if n["type"] == "ci-all-green" {
+			green = n
+		}
+	}
+	require.NotNil(t, green)
+	assert.Equal(t, true, green["green_unverified"], "the green says the suite list was truncated")
+	assert.Contains(t, green["message"], "unverified")
 }
