@@ -28,10 +28,11 @@ const (
 
 // GreenUnverifiedTruncated is the reason an otherwise green read still says
 // it was truncated: the payload held more check suites than the read could
-// fetch, so a check in an unread suite may be failing or still running. The
-// verdict is reported, not withheld, and its message names what is unread:
-// withholding it left a watch on such a head silent forever.
-const GreenUnverifiedTruncated = "check suite list was truncated"
+// fetch, or a suite held more check runs, so a check in the unread part may be
+// failing or still running. The verdict is reported, not withheld, and its
+// message names what is unread: withholding it left a watch on such a head
+// silent forever.
+const GreenUnverifiedTruncated = "the check suite or check run list was truncated"
 
 // ciView is the part of one CI read that the green verdict depends on.
 type ciView struct {

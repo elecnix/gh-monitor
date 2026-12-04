@@ -361,3 +361,23 @@ func TestGreenVerdict_AGreenOwedAcrossATruncatedReadIsNotLost(t *testing.T) {
 	assert.True(t, n.GreenUnverified)
 	assert.Nil(t, greenIn(polls[1]), "the complete read after it has no second green to report")
 }
+
+// TestGreenVerdict_AFirstPollOnATruncatedRunListReportsUnverified: the reason
+// a first-poll green is flagged unverified is TruncatedSuites, which
+// truncatedSuites() sets when a suite held more check runs than the read could
+// fetch as well as when the suite list itself was short. A green over either
+// truncation must not claim a complete read.
+func TestGreenVerdict_AFirstPollOnATruncatedRunListReportsUnverified(t *testing.T) {
+	pr := mkChecksPR("head1", passed("build"))
+	pr.Commits.Nodes[0].Commit.CheckSuites.Nodes[0].CheckRuns.TotalCount = 51
+
+	var got []backend.Update
+	c := NewPRConsumer(greenOpts())
+	c.Consume(Snapshot(pr, SnapshotOptions{}), func(u backend.Update) { got = append(got, u) })
+
+	g := greenIn(got)
+	require.NotNil(t, g)
+	n := Render(*g, prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "truncated")
+}

@@ -156,9 +156,9 @@ type Notification struct {
 	HeadSHA      string   `json:"head_sha,omitempty"`
 	// GreenUnverified marks a ci-all-green that does not stand for every
 	// check passing: it names no passed check, so nothing shows the checks
-	// were there to pass, or its check suite list was truncated, so part of
-	// the payload went unread. The event is still delivered; the field and
-	// the message's "⚠ unverified" suffix say what it is worth.
+	// were there to pass, or its check suite or check run list was truncated,
+	// so part of the payload went unread. The event is still delivered; the
+	// field and the message's "⚠ unverified" suffix say what it is worth.
 	GreenUnverified bool   `json:"green_unverified,omitempty"`
 	CommitShortOid  string `json:"commit_short_oid,omitempty"`
 	CommitAuthor    string `json:"commit_author,omitempty"`
@@ -350,7 +350,7 @@ func renderNotificationPR(opts RunOptions, status *PRStatus, typ string, ev Even
 	if status != nil && status.TruncatedSuites && ev.Type != EventCIAllGreen {
 		// The green's own suffix says what the truncation is worth for the
 		// verdict; on every other event it is a caveat about the snapshot.
-		msg = msg + " | ⚠ check suite list was truncated — snapshot may be incomplete"
+		msg = msg + " | ⚠ check suites or check runs were truncated — snapshot may be incomplete"
 	}
 	msg += unverifiedGreenSuffix(ev)
 
