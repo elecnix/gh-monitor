@@ -381,3 +381,35 @@ func TestGreenVerdict_AFirstPollOnATruncatedRunListReportsUnverified(t *testing.
 	assert.True(t, n.GreenUnverified)
 	assert.Contains(t, n.Message, "truncated")
 }
+
+// TestGreenVerdict_RefWatchOnATruncatedReadReportsUnverified: the truncation
+// rule was carried by the pull-request status only, so a ref or commit watch
+// on a truncated suite list still rendered a plain green. The ref snapshot
+// carries the same flag, and the ref diff and renderer apply the same rule.
+func TestGreenVerdict_RefWatchOnATruncatedReadReportsUnverified(t *testing.T) {
+	target := RefTarget{}
+	target.Target.Oid = "abcdef1234"
+	target.Target.CheckSuites = SuiteNodes{
+		TotalCount: 60,
+		Nodes: []CheckSuite{{
+			Status: "COMPLETED", Conclusion: "",
+			CheckRuns: RunNodes{Nodes: []CheckRun{passed("build")}},
+		}},
+	}
+	curr := SnapshotRef(&target)
+	require.True(t, curr.TruncatedSuites, "the ref status carries the truncation")
+
+	prev := *curr
+	prev.SuccessfulChecks, prev.PendingChecks = nil, []string{"CI"}
+	curr.MissingChecks = nil
+
+	events := DiffRef(&prev, curr)
+	require.Len(t, events, 1)
+	require.Equal(t, EventCIAllGreen, events[0].Type)
+
+	opts := greenOpts()
+	opts.Identity = resolver.Identity{Target: string(backend.KindRef), Owner: "o", Repo: "r", Ref: "refs/heads/main"}
+	n := Render(opts.update(curr, events[0]), prefs.DefaultPreferences(), 0)
+	assert.True(t, n.GreenUnverified)
+	assert.Contains(t, n.Message, "truncated")
+}

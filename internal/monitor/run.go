@@ -470,13 +470,22 @@ func renderNotificationRef(opts RunOptions, status *RefStatus, typ string, ev Ev
 			Author:          status.Author,
 			MessageHeadline: status.MessageHeadline,
 		})
+		// Same rule as the pull request: a green that names no reason over a
+		// truncated status is still an unverified green.
+		if ev.Type == EventCIAllGreen && ev.Unverified == "" && status.TruncatedSuites {
+			ev.Unverified = GreenUnverifiedTruncated
+		}
 	}
 	vars := buildVarsRef(opts.Identity, status, ev, opts.Interval)
 	vars["checksReadAt"] = opts.now().UTC().Format(time.RFC3339)
+	msg := prefs.Interpolate(opts.Prefs.Templates[typ], vars)
+	if status != nil && status.TruncatedSuites && ev.Type != EventCIAllGreen {
+		msg += " | ⚠ check suites or check runs were truncated — snapshot may be incomplete"
+	}
 	n := Notification{
 		Type:      typ,
 		PRLabel:   vars["prLabel"],
-		Message:   prefs.Interpolate(opts.Prefs.Templates[typ], vars) + unverifiedGreenSuffix(ev),
+		Message:   msg + unverifiedGreenSuffix(ev),
 		Timestamp: opts.now(),
 	}
 	n.PRUrl = vars["prUrl"]

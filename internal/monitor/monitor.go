@@ -1233,6 +1233,10 @@ type RefStatus struct {
 	ObservedChecks   []string `json:"observed_checks,omitempty"`
 	MissingChecks    []string `json:"missing_checks,omitempty"`
 	GreenWithheld    string   `json:"green_withheld,omitempty"`
+	// TruncatedSuites means what it means on PRStatus: the payload carried
+	// more check suites, or more runs in a suite, than the read could fetch,
+	// so a green is reported unverified rather than withheld.
+	TruncatedSuites bool `json:"truncated_suites,omitempty"`
 }
 
 // SnapshotRef distills a RefTarget into a RefStatus for CI-only monitoring.
@@ -1261,6 +1265,7 @@ func SnapshotRef(ref *RefTarget) *RefStatus {
 	status.PendingChecks = ci.Pending
 	status.SuccessfulChecks = ci.Successful
 	status.ObservedChecks = ci.ObservedChecks
+	status.TruncatedSuites = ci.Truncated
 	return status
 }
 

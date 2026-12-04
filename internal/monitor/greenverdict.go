@@ -166,6 +166,7 @@ func refCIView(s *RefStatus) *ciView {
 		pending:    s.PendingChecks,
 		successful: s.SuccessfulChecks,
 		observed:   s.ObservedChecks,
+		truncated:  s.TruncatedSuites,
 		missing:    s.MissingChecks,
 		withheld:   s.GreenWithheld,
 	}
