@@ -300,7 +300,14 @@ func (w *coverWatch) fetchOnce(mode string) (ok, degraded bool) {
 	o.Baseline = w.baseline
 	ch, err := w.s.Fallback.Watch(w.ctx, w.t, o)
 	if err != nil {
-		w.notice(fmt.Sprintf("⚠️ could not fetch %s (%v); sub-daemon updates continue from the last known state", w.t, err))
+		// The caller decides where the watch goes next: with no baseline it
+		// moves to the hub, so only a read against an existing baseline may
+		// promise that sub-daemon updates continue (Cite, PR #261).
+		msg := fmt.Sprintf("⚠️ could not fetch %s (%v)", w.t, err)
+		if w.baseline != "" {
+			msg += "; sub-daemon updates continue from the last known state"
+		}
+		w.notice(msg)
 		return true, true
 	}
 	for u := range ch {

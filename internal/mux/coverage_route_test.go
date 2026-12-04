@@ -2,8 +2,10 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,8 +25,9 @@ type scriptHub struct {
 	continuous int
 	opts       []backend.WatchOptions
 	active     int
-	failing    bool // the continuous first poll reports a failing check
-	onceFails  bool // the seeding read fails the way a GraphQL error does
+	failing    bool  // the continuous first poll reports a failing check
+	onceFails  bool  // the seeding read fails the way a GraphQL error does
+	onceErr    error // the seeding read cannot start at all
 }
 
 func (h *scriptHub) Watch(ctx context.Context, t backend.Target, opts backend.WatchOptions) (<-chan backend.Update, error) {
@@ -39,6 +42,9 @@ func (h *scriptHub) Watch(ctx context.Context, t backend.Target, opts backend.Wa
 	failing := h.failing
 	h.mu.Unlock()
 
+	if opts.Once && h.onceErr != nil {
+		return nil, h.onceErr
+	}
 	ch := make(chan backend.Update, 4)
 	if opts.Once {
 		if h.onceFails {
@@ -446,5 +452,38 @@ func TestCoveredFirstWatchFallsBackWhenTheBacklogReadFails(t *testing.T) {
 		if b == "" {
 			t.Fatalf("a sub-daemon was handed a watch whose backlog read produced no observation; baselines = %q", baselines)
 		}
+	}
+}
+
+// TestCoveredFailedSeedNoticeDoesNotPromiseSubdaemonUpdates pins the notice
+// contract for a seed read that cannot start: the watch moves to the hub, so
+// the first notice must state the failure without promising sub-daemon
+// updates that will not come. Cite flagged the contradiction on PR #261.
+func TestCoveredFailedSeedNoticeDoesNotPromiseSubdaemonUpdates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	rig := newCovRig(t, ctx, time.Hour, func(m *CoverageMap) {
+		m.Apply("fakebroker", remote.CoverageEntry{Repo: "o/r", Covered: true, LastEvent: time.Now()})
+	})
+	rig.hub.onceErr = errors.New("no route to the hub")
+	_, seen := rig.watch(t, ctx)
+
+	eventually(t, "the hub serves the watch after the failed seed", func() bool {
+		return countType(seen(), backend.EventFirstPoll) == 1
+	})
+	var fetchNotice, failoverNotice string
+	for _, u := range seen() {
+		if fetchNotice == "" && strings.Contains(u.Event.Notice, "could not fetch") {
+			fetchNotice = u.Event.Notice
+		}
+		if failoverNotice == "" && strings.Contains(u.Event.Notice, "polling it through the hub instead") {
+			failoverNotice = u.Event.Notice
+		}
+	}
+	if fetchNotice == "" || failoverNotice == "" {
+		t.Fatalf("both notices must arrive; got fetch %q, failover %q", fetchNotice, failoverNotice)
+	}
+	if strings.Contains(fetchNotice, "sub-daemon updates continue") {
+		t.Fatalf("a failed seed moves the watch to the hub, so its notice must not promise sub-daemon updates; got %q", fetchNotice)
 	}
 }
