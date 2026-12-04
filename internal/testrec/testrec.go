@@ -89,10 +89,8 @@ func (r *Recorder[T]) Len() int {
 // own — and two tests that watch different callbacks do not write the
 // same wrapper twice.
 func New[T any, A, B, C, D any](build func(A, B, C, D) T) (*Recorder[T], func(A, B, C, D)) {
-	r := &Recorder[T]{}
-	return r, func(a A, b B, c C, d D) {
-		r.Add(build(a, b, c, d))
-	}
+	r, feed := New5(func(a A, b B, c C, d D, _ struct{}) T { return build(a, b, c, d) })
+	return r, func(a A, b B, c C, d D) { feed(a, b, c, d, struct{}{}) }
 }
 
 // New5 is New for a watched callback that takes five arguments: a hub fetch
