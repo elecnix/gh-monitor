@@ -717,13 +717,13 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 				owner, repo)
 		}
 		if prNumber > 0 {
-			_ = h.RefreshPR(resolver.Identity{Owner: owner, Repo: repo, Number: prNumber})
+			_ = h.RefreshVia(backend.BackendBroker, resolver.Identity{Owner: owner, Repo: repo, Number: prNumber})
 			return
 		}
 		// No PR number on the event (e.g. check_run/check_suite, which key
 		// off a commit SHA): refresh every PR this daemon currently watches
 		// for that repository rather than guess which one changed.
-		h.RefreshRepo(owner, repo)
+		h.RefreshRepoVia(backend.BackendBroker, owner, repo)
 	}
 
 	go func() {

@@ -56,13 +56,13 @@ func lifecycleStates() []*monitor.PullRequest {
 
 func intPtr(n int) *int { return &n }
 
-// lifecycleAdvance is what the watch must report as it walks lifecycleStates,
-// one fetch per state. The first fetch is the first poll; the fourth state
-// adds a comment and a thread together, so one fetch reports both, and the
-// pushed head is green on its own commit.
+// lifecycleAdvance is what the watch must report as it walks lifecycleStates:
+// one entry per state, one fetch per state. The first fetch is the first poll
+// and diffs against an empty baseline, so it also reports the failing check.
 var lifecycleAdvance = [][]backend.EventType{
-	{backend.EventFirstPoll},
-	{backend.EventNewFailingChecks},
+	// The first poll diffs against an empty baseline, so the failing check it
+	// finds is new on the same fetch.
+	{backend.EventFirstPoll, backend.EventNewFailingChecks},
 	{backend.EventCIAllGreen},
 	{backend.EventConflict},
 	{backend.EventNewGeneralComments, backend.EventNewUnresolvedThreads},

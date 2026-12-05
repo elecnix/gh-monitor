@@ -125,7 +125,9 @@ func (w *coverWatch) prefChanged() <-chan struct{} {
 // sub-daemon p.
 func (w *coverWatch) route() (p *remote.Provider, lastEvent time.Time, onSubdaemon bool) {
 	if w.s.prefersHub(w.t) {
-		w.forceHub = false
+		// The preference outranks coverage, but it does not undo the guard a
+		// dead sub-daemon set: forceHub stays until the sub-daemon reports a
+		// new epoch, even if the preference lapses back in the meantime.
 		return w.s.Reg.Provider(w.t.Kind), time.Time{}, false
 	}
 	p, covered, last, _ := w.s.Reg.coverageRoute(w.t)

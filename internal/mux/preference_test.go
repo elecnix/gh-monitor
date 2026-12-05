@@ -161,3 +161,48 @@ func TestSubdaemonUpdatesAreStampedBroker(t *testing.T) {
 		t.Fatalf("a stamp the sub-daemon set itself must survive; got backend=%q", got[1].Backend)
 	}
 }
+
+// TestPreferenceFlipDoesNotReviveADeadSubdaemon pins the guard's lifetime: a
+// sub-daemon that ended a watch stays out until it reports a new coverage
+// epoch, even if the hub preference lapses in between. Clearing the guard on
+// a preference flip would hand the watch back to a sub-daemon that had just
+// dropped it.
+func TestPreferenceFlipDoesNotReviveADeadSubdaemon(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	rig := newCovRig(t, ctx, time.Hour, func(m *CoverageMap) {
+		m.Apply("broker", remote.CoverageEntry{Repo: "o/r", Covered: true, LastEvent: time.Now()})
+	})
+	rig.sub.endFirst = true
+	pref := newFlipPref(false)
+	rig.rs.Pref = pref
+	_, seen := rig.watch(t, ctx)
+
+	// The sub-daemon ends its first watch; the hub takes over under the same
+	// coverage epoch.
+	eventually(t, "the sub-daemon to end its watch", func() bool {
+		return rig.sub.watchCalls() >= 1
+	})
+	eventually(t, "the hub to serve the watch", func() bool {
+		_, _, active := rig.hub.counts()
+		return active == 1
+	})
+
+	// The preference moves to the hub, is observed there, and moves back. The
+	// dead sub-daemon must not be asked again: only a new coverage epoch may
+	// do that. The pause between the flips lets the watch observe each one;
+	// two flips inside one scheduling window coalesce into the placement it
+	// already has.
+	pref.flip(true)
+	time.Sleep(100 * time.Millisecond)
+	pref.flip(false)
+	time.Sleep(300 * time.Millisecond)
+	if got := rig.sub.watchCalls(); got != 1 {
+		t.Fatalf("a preference round trip revived a dead sub-daemon; watch calls = %d", got)
+	}
+	_, _, active := rig.hub.counts()
+	if active != 1 {
+		t.Fatalf("the hub must keep serving the watch; active = %d", active)
+	}
+	_ = seen
+}

@@ -305,16 +305,16 @@ func (w *Writer) rotateLocked(day string) error {
 	return nil
 }
 
-// dayBefore is the calendar day n days before t, at midnight in t's own
-// location: the file names are written with the local date, so the boundary
-// must be a local midnight or a timezone east of UTC shifts it by a day. The
-// first step lands on midnight, where AddDate has no daylight-saving hour to
-// lose, and it takes n days at once so no intermediate month re-dates the
-// result.
-func (w *Writer) dayBefore(t time.Time, n int) time.Time {
+// dayBefore names the calendar day n days before t, as the day string the file
+// names carry. The walk is anchored at noon, not midnight: a few zones start
+// daylight saving at midnight, so that hour does not exist on some dates and
+// time.Date normalizes it to 01:00, which shifts a midnight-anchored boundary
+// a day late. Noon always exists. Callers compare the result as a string,
+// which is what the daily file names are.
+func (w *Writer) dayBefore(t time.Time, n int) string {
 	year, month, day := t.Date()
-	midnight := time.Date(year, month, day, 0, 0, 0, 0, t.Location())
-	return midnight.AddDate(0, 0, -n)
+	noon := time.Date(year, month, day, 12, 0, 0, 0, t.Location())
+	return noon.AddDate(0, 0, -n).Format(dayFormat)
 }
 
 // prune removes events-*.jsonl files older than keepDays. Caller holds no
@@ -340,14 +340,14 @@ func (w *Writer) prune() error {
 		if !strings.HasPrefix(name, fileNamePrefix) || !strings.HasSuffix(name, fileExt) {
 			continue
 		}
-		// In the writer's own location: time.Parse yields a UTC midnight,
-		// and west of UTC that instant is before the local midnight of the
-		// same date, so every file would read as a day older than it is.
-		day, err := time.ParseInLocation(dayFormat, strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt), now().Location())
-		if err != nil {
+		// The file's day compared as a day, never as an instant: the names
+		// are zero-padded ISO dates, so string order is date order, and no
+		// timezone or daylight-saving rule can move a boundary by a day.
+		day := strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt)
+		if _, err := time.Parse(dayFormat, day); err != nil {
 			continue // not one of ours; leave it alone
 		}
-		if day.Before(oldestKept) {
+		if day < oldestKept {
 			stale = append(stale, filepath.Join(w.dir, name))
 		}
 	}

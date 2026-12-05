@@ -69,11 +69,20 @@ func (s *stubEventAPI) Stream(ctx context.Context, _ string, onEvent func(events
 func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
 	api := newStubEventAPI()
 	var fetched atomic.Int32
+	// The first fetch finds a failing check and every later one a passing
+	// suite: only a fetch woken after the event can report ci-all-green, so
+	// the update the test waits for is the event's own, not the first poll's.
+	var green atomic.Bool
 	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
 		fetched.Add(1)
+		conclusion := "SUCCESS"
+		if !green.Load() {
+			conclusion = "FAILURE"
+			green.Store(true)
+		}
 		return &monitor.PullRequest{State: "OPEN", Commits: monitor.CommitNodes{Nodes: []monitor.Commit{{
 			Commit: monitor.CommitDetails{Oid: "aaaaaaa", CheckSuites: monitor.SuiteNodes{Nodes: []monitor.CheckSuite{{
-				Status: "COMPLETED", Conclusion: "SUCCESS", App: monitor.AppInfo{Name: "CI"},
+				Status: "COMPLETED", Conclusion: conclusion, App: monitor.AppInfo{Name: "CI"},
 			}}}},
 		}}}}, nil
 	}, nil, time.Hour, nil)
@@ -118,7 +127,8 @@ func TestEventStreamsWiringServesAPRWatchFromTheHub(t *testing.T) {
 		t.Fatalf("the first poll must name the path serving the watch; got backend %q", got)
 	}
 
-	// An event on the stream wakes one fetch, and its update says so.
+	// An event on the stream wakes one fetch, and its update says so: the
+	// green the failing first poll could not report arrives with it.
 	before := fetched.Load()
 	api.mu.Lock()
 	deliver := api.deliver
@@ -217,4 +227,29 @@ func (r *refusingEventAPI) Delete(context.Context, string) error { return nil }
 
 func (r *refusingEventAPI) Stream(context.Context, string, func(eventstream.Event)) (eventstream.StreamEnd, error) {
 	return eventstream.StreamEnd{}, nil
+}
+
+// TestBackendNamerNamesOnlyPullRequests pins the namer's kind gate: a watch on
+// an issue or a run can share a number with a pull request, and without the
+// gate the namer would stamp it `event-streams` though no stream carries it.
+func TestBackendNamerNamesOnlyPullRequests(t *testing.T) {
+	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return &monitor.PullRequest{State: "OPEN"}, nil
+	}, nil, time.Hour, nil)
+	t.Cleanup(h.Stop)
+	m := newEventStreamsManager(eventstream.ModeAuto, newStubEventAPI(), h, nil)
+	m.Verdict.Record(eventstream.StatusEnabled, "")
+	name := eventStreamsBackendNamer(m, h)
+
+	pr := backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7, Host: "github.com"}
+	if got := name(pr); got != backend.BackendEventStreams {
+		t.Fatalf("a pull request must name event streams; got %q", got)
+	}
+	for _, kind := range []backend.Kind{backend.KindIssue, backend.KindRun, backend.KindRef, backend.KindCommit, backend.KindRepo} {
+		tgt := pr
+		tgt.Kind = kind
+		if got := name(tgt); got != backend.BackendPolling {
+			t.Fatalf("a %s target must not name event streams; got %q", kind, got)
+		}
+	}
 }

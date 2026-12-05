@@ -87,12 +87,12 @@ func newSSEServer(t *testing.T) *sseServer {
 		s.mu.Lock()
 		s.requests.Add(r.Method + " " + r.URL.Path)
 		hold, code, frames := s.streamHold, s.streamCode, s.streamFrames
-		heartbeat := s.heartbeat
+		heartbeat, probeCode := s.heartbeat, s.probeCode
 		s.mu.Unlock()
 
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/event-subscriptions":
-			if s.probeCode != http.StatusOK {
+			if probeCode != http.StatusOK {
 				w.WriteHeader(s.probeCode)
 				_, _ = fmt.Fprintf(w, `{"message":"Event subscriptions are not enabled for this account"}`)
 				return

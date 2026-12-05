@@ -76,15 +76,23 @@ func wireEventStreams(ctx context.Context, m *eventstream.Manager, h *hub.Hub) {
 		}
 		m.Unwatch(r)
 	})
-	h.SetBackendNamer(func(t backend.Target) string {
-		if m.PrefersHub(refOf(t)) {
+	h.SetBackendNamer(eventStreamsBackendNamer(m, h))
+}
+
+// eventStreamsBackendNamer names the wake path serving a target: event streams
+// for a pull request a stream can carry, the broker for a repository it
+// covers, and polling otherwise. Only the PR kind can be carried by a stream;
+// an issue or a run that shares a number with one must not claim it.
+func eventStreamsBackendNamer(m *eventstream.Manager, h *hub.Hub) hub.BackendNamer {
+	return func(t backend.Target) string {
+		if t.Kind == backend.KindPR && m.PrefersHub(refOf(t)) {
 			return backend.BackendEventStreams
 		}
 		if h.BrokerCovers(t.Owner, t.Repo) {
 			return backend.BackendBroker
 		}
 		return backend.BackendPolling
-	})
+	}
 }
 
 // tokenSource caches one host's token. fresh asks for a token newer than the
