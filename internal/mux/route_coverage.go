@@ -112,9 +112,24 @@ func (w *coverWatch) run() {
 	}
 }
 
+// prefChanged is the preference's change signal, or a channel that never
+// fires when no preference is configured.
+func (w *coverWatch) prefChanged() <-chan struct{} {
+	if w.s.Pref == nil {
+		return nil
+	}
+	return w.s.Pref.Changed()
+}
+
 // route reads coverage and reports whether the watch belongs on the
 // sub-daemon p.
 func (w *coverWatch) route() (p *remote.Provider, lastEvent time.Time, onSubdaemon bool) {
+	if w.s.prefersHub(w.t) {
+		// The preference outranks coverage, but it does not undo the guard a
+		// dead sub-daemon set: forceHub stays until the sub-daemon reports a
+		// new epoch, even if the preference lapses back in the meantime.
+		return w.s.Reg.Provider(w.t.Kind), time.Time{}, false
+	}
 	p, covered, last, _ := w.s.Reg.coverageRoute(w.t)
 	if !covered {
 		w.forceHub = false
@@ -162,6 +177,12 @@ func (w *coverWatch) serveHub(changed <-chan struct{}) phase {
 			}
 		case <-changed:
 			changed = w.s.Reg.cov.Changed()
+			if w.midBatch {
+				pending = true
+			} else if !w.stillHere(false) {
+				return phaseMoved
+			}
+		case <-w.prefChanged():
 			if w.midBatch {
 				pending = true
 			} else if !w.stillHere(false) {
@@ -242,6 +263,12 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 			}
 		case <-changed:
 			changed = w.s.Reg.cov.Changed()
+			if w.midBatch {
+				pending = true
+			} else if !w.stillHere(true) {
+				return phaseMoved
+			}
+		case <-w.prefChanged():
 			if w.midBatch {
 				pending = true
 			} else if !w.stillHere(true) {

@@ -20,6 +20,7 @@ type fetchObservation struct {
 	target  backend.Target
 	tier    monitor.QueryTier
 	changed bool
+	backend string
 	at      time.Time
 }
 
@@ -28,9 +29,9 @@ type fetchObservation struct {
 // newFetchRecorder returns a recorder and the callback that feeds it. The
 // callback has the shape the hub's fetch observer has, so the test hands it
 // straight to the hub.
-func newFetchRecorder() (*testrec.Recorder[fetchObservation], func(backend.Target, monitor.QueryTier, bool, time.Time)) {
-	return testrec.New(func(target backend.Target, tier monitor.QueryTier, changed bool, at time.Time) fetchObservation {
-		return fetchObservation{target: target, tier: tier, changed: changed, at: at}
+func newFetchRecorder() (*testrec.Recorder[fetchObservation], func(backend.Target, monitor.QueryTier, bool, string, time.Time)) {
+	return testrec.New5(func(target backend.Target, tier monitor.QueryTier, changed bool, backendName string, at time.Time) fetchObservation {
+		return fetchObservation{target: target, tier: tier, changed: changed, backend: backendName, at: at}
 	})
 }
 

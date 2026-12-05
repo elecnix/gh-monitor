@@ -46,6 +46,18 @@ type Update struct {
 	// poll on this?" or "did the sub-daemon see this?".
 	Source string `json:"source,omitempty"`
 
+	// Backend names the wake path that made the producing fetch run:
+	// BackendEventStreams when a GitHub Event Streams event (or a stream that
+	// just opened) triggered it, BackendBroker when a webhook broker's wake
+	// did, and BackendPolling for a timer tick or the first read of a watch.
+	// It is empty on notices, which no fetch produced.
+	//
+	// Source says which process delivered an update; Backend says why the
+	// read behind it happened. A watch can be served by Event Streams and
+	// still see a conversation comment through a poll, because Event Streams
+	// sends no event for one, and the log has to be able to say so.
+	Backend string `json:"backend,omitempty"`
+
 	// Status is the target's state at observation time, or nil when the
 	// backend does not have one.
 	Status Status `json:"-"`

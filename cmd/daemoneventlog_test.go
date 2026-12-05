@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,9 +108,9 @@ func TestDaemon_EventLogRecordsHubFetchesAndFailovers(t *testing.T) {
 	brokerSock := shortSocket(t, "ghmon-log-broker-*.d")
 	startFakeSubdaemon(t, serveCtx, brokerSock, []backend.Kind{backend.KindPR}, sub)
 
-	var fetches int64
+	var fetches atomic.Int32
 	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
-		fetches++
+		fetches.Add(1)
 		return backlogPR(), nil
 	}, nil, time.Hour, nil)
 	t.Cleanup(h.Stop)
@@ -164,7 +165,7 @@ func TestDaemon_EventLogRecordsHubFetchesAndFailovers(t *testing.T) {
 	}
 done:
 	// The hub's backlog fetch must have been observed.
-	require.Positive(t, fetches, "the hub served the backlog")
+	require.Positive(t, fetches.Load(), "the hub served the backlog")
 
 	records := readLogRecords(t, logDir)
 
@@ -179,6 +180,7 @@ done:
 	assert.Equal(t, float64(7), fr["target"].(map[string]any)["number"], "the fetch names the target's number")
 	assert.NotEmpty(t, fr["tier"], "the fetch names the tier it ran at")
 	assert.Contains(t, fr, "changed", "the fetch says whether it changed anything")
+	assert.Equal(t, "polling", fr["backend"], "the fetch names the wake path that made it run")
 	assert.NotEmpty(t, fr["at"], "the fetch says when it happened")
 
 	// (3) The failover from the sub-daemon to the hub is recorded.
@@ -208,9 +210,9 @@ func TestDaemon_EventLogRecordsWhyAWatchStreamEnded(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	t.Cleanup(func() { cancel(errors.New("test finished")) })
 
-	var fetches int64
+	var fetches atomic.Int32
 	h := hub.New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
-		fetches++
+		fetches.Add(1)
 		return openPR(), nil
 	}, nil, time.Hour, nil)
 	t.Cleanup(h.Stop)

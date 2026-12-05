@@ -159,6 +159,54 @@ cgroup. The rules that follow from that:
   the path is left to it. Every daemon claims the owner record, a
   socket-activated one included.
 
+## The backend wake chain
+
+A pull-request watch is served by the first backend that works, in this order:
+GitHub Event Streams, the broker transport, interval polling. The order lives
+in the router's preference (`mux.RoutingSource.Pref`, fed by
+`eventstream.Manager`), not in any one backend, and every backend only ever
+decides **when** the hub's authoritative fetch runs — never what it returns.
+Two rules follow, and breaking either reintroduces the failure the chain
+exists to remove:
+
+- **An event is never state.** Event Streams has no replay, and a broker's
+  stream can drop messages; an update must always come from a fetch. A wake is
+  a non-blocking send plus a recorded backend name, nothing more.
+- **Every delivered update names its backend.** `Update.Backend` is set from
+  the wake path that made the fetch run (`hub.fetchWithVia`, `RefreshVia`,
+  `RefreshRepoVia`), and the first poll of a watch names the path serving the
+  watch (`hub.SetBackendNamer`). A backend that delivers an update without one
+  leaves a log that cannot answer "did an event wake this, or a timer?".
+
+The pieces, and what each owns:
+
+- `internal/eventstream` — the probe (one cached `GET /event-subscriptions`;
+  a 403 is "not enabled"), the SSE client (heartbeats, `github.stream.end`
+  outcomes, an idle watchdog), and the per-PR `Manager` (one stream per watched
+  pull request, a cooldown when a PR keeps failing, one log line per backend
+  switch). It never imports `internal/hub`: the daemon wires `Wake`,
+  `Fallback` and `Switch` to the hub and the event log.
+- the hub's watch observer (`SetWatchObserver`) — the only place that knows
+  when a target gains its first consumer and loses its last. The daemon starts
+  and stops the stream there. `SetBackendNamer` labels the first poll; subscribe hands a new
+  consumer the poller's last snapshot, stamped with the serving path, so a
+  second watcher does not read "polling" while an event stream carries it.
+- `internal/mux.Preference` — what lets the hub outrank a sub-daemon. The
+  coverage-routed path re-asks it (`coverWatch.prefChanged`) and moves the
+  watch; the kind-routed path asks once at placement. A sub-daemon's own
+  updates are stamped `broker` in `stampSource` when it did not stamp itself.
+- `cmd/eventstreams.go` — the probe at startup, `GH_MONITOR_EVENT_STREAMS`
+  (`auto` | `off` | `on`), and the `backend-switch` event-log record. The
+  daemon's stderr goes to `/dev/null` when detached, so the record is the
+  only place a detached daemon's switch survives.
+
+Contract tests live in `internal/hub/contract_test.go`: one PR episode (failing
+CI, green, conflict, comment and thread, a push, a merge) must produce the
+same updates in the same order whether broker wakes, Event Streams wakes or the
+poll timer run the fetches, with only `Update.Backend` differing. A new backend joins the chain
+by adding a driver to those tests, not by writing its own idea of the first
+poll.
+
 ## Releasing
 
 Read [`.github/workflows/release.yml`](.github/workflows/release.yml) before

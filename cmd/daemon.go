@@ -353,6 +353,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr())
 	}
 	startBrokerTransport(ctx, cmd, h)
+	eventStreams := startEventStreams(ctx, cmd, h, evlog)
 	startUpgradeWatcher(ctx, cmd, socket, interval)
 	startSelfUpdate(ctx, cmd)
 
@@ -363,6 +364,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		coverage:        coverage,
 		interval:        interval,
 		safety:          prefs.CoveredSafetyInterval(daemonPrefs.CoveredSafetyInterval),
+		pref:            eventStreamsPreference{m: eventStreams},
 		handedOff:       &handedOff,
 		evlog:           evlog,
 		socket:          d.socket,
@@ -576,8 +578,8 @@ func (s *eventLogSink) log(record any) {
 
 // logFetch records one hub fetch: the target, the tier the read ran at, and
 // whether it changed anything.
-func (s *eventLogSink) logFetch(target backend.Target, tier string, changed bool, at time.Time) {
-	s.log(eventlog.NewFetchRecord(target, tier, changed, at))
+func (s *eventLogSink) logFetch(target backend.Target, tier string, changed bool, backendName string, at time.Time) {
+	s.log(eventlog.NewFetchRecord(target, tier, changed, backendName, at))
 }
 
 // logFailover records one watch that fell back from a sub-daemon to the
@@ -595,8 +597,8 @@ func daemonFetchObserver(w *eventlog.Writer) hub.FetchObserver {
 	if sink == nil {
 		return nil
 	}
-	return func(target backend.Target, tier monitor.QueryTier, changed bool, at time.Time) {
-		sink.logFetch(target, tier.String(), changed, at)
+	return func(target backend.Target, tier monitor.QueryTier, changed bool, backendName string, at time.Time) {
+		sink.logFetch(target, tier.String(), changed, backendName, at)
 	}
 }
 
@@ -715,13 +717,13 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 				owner, repo)
 		}
 		if prNumber > 0 {
-			_ = h.RefreshPR(resolver.Identity{Owner: owner, Repo: repo, Number: prNumber})
+			_ = h.RefreshVia(backend.BackendBroker, resolver.Identity{Owner: owner, Repo: repo, Number: prNumber})
 			return
 		}
 		// No PR number on the event (e.g. check_run/check_suite, which key
 		// off a commit SHA): refresh every PR this daemon currently watches
 		// for that repository rather than guess which one changed.
-		h.RefreshRepo(owner, repo)
+		h.RefreshRepoVia(backend.BackendBroker, owner, repo)
 	}
 
 	go func() {
@@ -807,12 +809,16 @@ const handoffStopped = "handing the socket to its successor"
 // successor daemon take over mid-flight (issue #73), and — when sub-daemons
 // are configured — the registry that routes kinds to them (issue #88).
 type daemonServer struct {
-	hub       *hub.Hub
-	listener  net.Listener
-	routes    *mux.Registry
-	coverage  *mux.CoverageMap // per-repository coverage; nil without sub-daemons
-	interval  time.Duration    // the hub's polling cadence, quoted in first-poll messages
-	safety    time.Duration    // coveredSafetyInterval; 0 turns the safety fetch off
+	hub      *hub.Hub
+	listener net.Listener
+	routes   *mux.Registry
+	coverage *mux.CoverageMap // per-repository coverage; nil without sub-daemons
+	interval time.Duration    // the hub's polling cadence, quoted in first-poll messages
+	safety   time.Duration    // coveredSafetyInterval; 0 turns the safety fetch off
+	// pref is the router's wake-path preference: the hub serves a pull
+	// request when an Event Streams stream can carry it, and a sub-daemon
+	// otherwise.
+	pref      mux.Preference
 	handedOff *atomic.Bool
 	evlog     *eventlog.Writer // the daemon's event log; nil when it is off
 	shutdown  func(reason string)
@@ -839,6 +845,7 @@ func serveClient(ctx context.Context, srv *daemonServer, conn net.Conn) {
 		src = mux.RoutingSource{
 			Reg: srv.routes, Fallback: hubSource{hub: srv.hub},
 			SafetyInterval: srv.safety, HubInterval: srv.interval,
+			Pref:       srv.pref,
 			OnFailover: daemonFailoverObserver(srv.evlog),
 		}
 	}

@@ -95,7 +95,36 @@ const (
 	// stream ended at the proxy in front of the daemon or at the daemon
 	// itself; only the daemon's side can.
 	KindWatchEnd = "watch-end"
+	// KindBackendSwitch records one target moving between wake paths: a
+	// stream dropping and a lower backend taking the watch over, or the
+	// higher path recovering. It is the record behind the one line a watch
+	// prints when its backend changes.
+	KindBackendSwitch = "backend-switch"
 )
+
+// BackendSwitchRecord is one target's move between wake paths: from one
+// backend to another, and why. A daemon started detached has no stderr to
+// read, so without this record the move exists only in a log that scrolled
+// past.
+type BackendSwitchRecord struct {
+	// Kind names the record: KindBackendSwitch.
+	Kind string `json:"kind"`
+	// Target is the watch whose backend moved.
+	Target backend.Target `json:"target"`
+	// From and To are backend names: "event-streams", "broker", "polling".
+	From string `json:"from"`
+	To   string `json:"to"`
+	// Reason says why the move happened, in the words the switch line used.
+	Reason string `json:"reason,omitempty"`
+	// At is when the move was recorded.
+	At time.Time `json:"at"`
+}
+
+// NewBackendSwitchRecord builds the record of one target moving from backend
+// from to backend to.
+func NewBackendSwitchRecord(target backend.Target, from, to, reason string, at time.Time) BackendSwitchRecord {
+	return BackendSwitchRecord{Kind: KindBackendSwitch, Target: target, From: from, To: to, Reason: reason, At: at}
+}
 
 // FetchRecord is one hub fetch (issue #122): the target that was read, the
 // tier it was read at, and whether the read changed anything.
@@ -117,6 +146,11 @@ type FetchRecord struct {
 	// Changed reports whether the read found anything different from the
 	// previous observation of this target.
 	Changed bool `json:"changed"`
+	// Backend names the wake path that made the fetch run: "event-streams",
+	// "broker", or "polling". It is why the read happened now, not on the
+	// next tick, and it is the field that says whether a wake path is
+	// actually carrying a watch or the timer is doing all the work.
+	Backend string `json:"backend,omitempty"`
 	// At is when the read happened.
 	At time.Time `json:"at"`
 }
@@ -127,12 +161,13 @@ type FetchRecord struct {
 //
 // The record's kind is set here, so a record cannot be written under the
 // wrong kind.
-func NewFetchRecord(target backend.Target, tier string, changed bool, at time.Time) FetchRecord {
+func NewFetchRecord(target backend.Target, tier string, changed bool, backendName string, at time.Time) FetchRecord {
 	return FetchRecord{
 		Kind:    KindHubFetch,
 		Target:  target,
 		Tier:    tier,
 		Changed: changed,
+		Backend: backendName,
 		At:      at,
 	}
 }
@@ -270,6 +305,18 @@ func (w *Writer) rotateLocked(day string) error {
 	return nil
 }
 
+// dayBefore names the calendar day n days before t, as the day string the file
+// names carry. The walk is anchored at noon, not midnight: a few zones start
+// daylight saving at midnight, so that hour does not exist on some dates and
+// time.Date normalizes it to 01:00, which shifts a midnight-anchored boundary
+// a day late. Noon always exists. Callers compare the result as a string,
+// which is what the daily file names are.
+func (w *Writer) dayBefore(t time.Time, n int) string {
+	year, month, day := t.Date()
+	noon := time.Date(year, month, day, 12, 0, 0, 0, t.Location())
+	return noon.AddDate(0, 0, -n).Format(dayFormat)
+}
+
 // prune removes events-*.jsonl files older than keepDays. Caller holds no
 // lock requirements; prune only runs under w.mu via rotateLocked/New.
 func (w *Writer) prune() error {
@@ -280,18 +327,27 @@ func (w *Writer) prune() error {
 	if err != nil {
 		return fmt.Errorf("read log dir: %w", err)
 	}
-	cutoff := now().AddDate(0, 0, -(w.keepDays - 1)) // keep exactly keepDays: today and the keepDays-1 days before it
+	// keepDays counts today, so a window of 1 keeps today's file and nothing
+	// older. The boundary is the OLDEST day the window keeps, and a file is
+	// stale only when its day is strictly before it: comparing against
+	// today-minus-keepDays instead pruned the file rotateLocked had just
+	// created whenever the window was one day, so the log silently wrote
+	// nothing.
+	oldestKept := w.dayBefore(now(), w.keepDays-1)
 	var stale []string
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, fileNamePrefix) || !strings.HasSuffix(name, fileExt) {
 			continue
 		}
-		day, err := time.Parse(dayFormat, strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt))
-		if err != nil {
+		// The file's day compared as a day, never as an instant: the names
+		// are zero-padded ISO dates, so string order is date order, and no
+		// timezone or daylight-saving rule can move a boundary by a day.
+		day := strings.TrimSuffix(strings.TrimPrefix(name, fileNamePrefix), fileExt)
+		if _, err := time.Parse(dayFormat, day); err != nil {
 			continue // not one of ours; leave it alone
 		}
-		if day.Before(cutoff) {
+		if day < oldestKept {
 			stale = append(stale, filepath.Join(w.dir, name))
 		}
 	}
