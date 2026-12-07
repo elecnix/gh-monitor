@@ -1406,8 +1406,13 @@ type poller struct {
 	errBackoff  time.Duration     // consecutive-failure backoff; doubles per failed fetch, resets on success
 	restNotice  *monitor.Event    // the mode notice while the poller reads PR state over REST (issue #123); nil in GraphQL mode
 	lastGraphQL time.Time         // when the last successful GraphQL fetch completed; the start of a REST-mode window
-	restFrom    time.Time         // the start of the current REST-mode window: lastGraphQL when REST mode began, zero when unknown
-	subs        map[*sub]struct{}
+	restFrom    time.Time         // the start of the current REST-mode window, from restWindowStart when REST mode began
+	// watchingSince is when this poller began watching its target. It is
+	// the earliest moment the poller could have observed anything, so it
+	// bounds a REST-mode window that opens before any GraphQL read succeeded
+	// (issue #265). Set once in newPoller; never changes.
+	watchingSince time.Time
+	subs          map[*sub]struct{}
 
 	// degradation owns what this poller can currently promise its
 	// subscribers: the degraded episodes in flight and the blind window they
@@ -1458,11 +1463,12 @@ func newPoller(h *Hub, id resolver.Identity, interval time.Duration) *poller {
 		// shed when nothing was. run() re-states it before the first fetch;
 		// it is set here so a subscriber that attaches before run starts
 		// reads the tier the first fetch will actually run at.
-		tier:        monitor.TierFull,
-		degradation: newDegradation(key.kind),
-		subs:        make(map[*sub]struct{}),
-		wake:        make(chan struct{}, 1),
-		stopc:       make(chan struct{}),
+		tier:          monitor.TierFull,
+		watchingSince: time.Now(),
+		degradation:   newDegradation(key.kind),
+		subs:          make(map[*sub]struct{}),
+		wake:          make(chan struct{}, 1),
+		stopc:         make(chan struct{}),
 	}
 }
 
@@ -1900,7 +1906,7 @@ func (p *poller) fetchViaREST(ctx context.Context, resetAt time.Time, via string
 
 	if !p.inRESTMode() {
 		p.mu.Lock()
-		from := p.lastGraphQL
+		from := p.restWindowStart()
 		p.mu.Unlock()
 		ev := restModeNotice(p.label(), resetAt, from)
 		p.setTier(monitor.TierStatus)
@@ -1919,12 +1925,26 @@ func (p *poller) fetchViaREST(ctx context.Context, resetAt time.Time, via string
 	p.deliver(curr, monitor.TierStatus)
 }
 
+// restWindowStart is the start of a REST-mode window opening now: the last
+// successful GraphQL read when there was one, otherwise the moment the poller
+// began watching. A watch whose first fetch is already refused has observed
+// nothing before it existed, so its start is the honest lower bound, and no
+// earlier time is invented (issue #265). The caller holds p.mu.
+func (p *poller) restWindowStart() time.Time {
+	if !p.lastGraphQL.IsZero() {
+		return p.lastGraphQL
+	}
+	return p.watchingSince
+}
+
 // restModeNotice is the degraded notice that starts REST mode for the PR at
 // label. It lists what REST cannot read and, when the headers gave one, the
 // time the GraphQL budget resets. from is the last successful GraphQL read,
-// which starts the window where those surfaces go unwatched (issue #99): the
-// moment the poller found GraphQL refused comes later. A zero from leaves
-// degraded_from empty, since the start is unknown.
+// or the watch's start when none succeeded yet (restWindowStart), which
+// starts the window where those surfaces go unwatched (issue #99): the moment
+// the poller found GraphQL refused comes later. A zero from leaves
+// degraded_from empty; only the one-shot read passes one, because it has no
+// earlier observation and no recovery to close a window.
 //
 // The notice also says that a merge or close read over REST ends the watch.
 // GraphQL still refuses at that point, so no catch-up read of comments and

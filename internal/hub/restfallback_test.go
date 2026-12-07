@@ -384,3 +384,44 @@ func TestPoller_SkipsGraphQLForEnterpriseHostWhileHeadersSayExhausted(t *testing
 	require.True(t, hasType(got, monitor.EventFirstPoll))
 	assert.Zero(t, atomic.LoadInt64(&graphqlCalls), "the enterprise host's readings say GraphQL is spent")
 }
+
+// TestPoller_RESTModeFromFirstFetchDeclaresItsWindow: a watch that starts while
+// the GraphQL budget is already spent has no successful GraphQL read to start
+// its REST-mode window, but it has a usable lower bound: the moment the poller
+// began watching the PR (issue #265). The old code started the window at the
+// zero lastGraphQL, so the entry notice carried no degraded_from and the
+// recovery notice carried neither degraded_from nor degraded_to, against the
+// DegradedFrom contract in backend/event.go.
+func TestPoller_RESTModeFromFirstFetchDeclaresItsWindow(t *testing.T) {
+	before := time.Now()
+	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+		return nil, graphqlRateLimited()
+	}, nil, time.Hour, nil, WithRESTFallback(func(ctx context.Context, _ resolver.Identity, _ any) (any, error) {
+		return prFixture(nil), nil
+	}))
+	t.Cleanup(h.Stop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
+	t.Cleanup(cancelSub)
+
+	entry, ok := noticeContaining(waitForNotice(t, ch, "reading PR state over REST"), "reading PR state over REST")
+	require.True(t, ok, "the first fetch is refused for rate limit, so the watch enters REST mode")
+	require.NotEmpty(t, entry.Event.DegradedFrom, "the entry notice starts the window when the watch began")
+	from, err := time.Parse(time.RFC3339, entry.Event.DegradedFrom)
+	require.NoError(t, err)
+	assert.False(t, from.Before(before.Truncate(time.Second)), "the window never starts before the watch existed")
+	assert.WithinDuration(t, before, from, 2*time.Second)
+	assert.Contains(t, entry.Event.Notice, "since "+entry.Event.DegradedFrom)
+
+	swapFetcher(h, func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+		return commentedPR(), nil
+	})
+	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
+	exit, ok := noticeContaining(waitForNotice(t, ch, "over GraphQL again"), "over GraphQL again")
+	require.True(t, ok, "GraphQL answering again ends REST mode")
+	assert.Equal(t, entry.Event.DegradedFrom, exit.Event.DegradedFrom, "the recovery declares the window the entry opened")
+	require.NotEmpty(t, exit.Event.DegradedTo, "the recovery closes the window")
+	assert.Contains(t, exit.Event.Notice, "between "+exit.Event.DegradedFrom+" and "+exit.Event.DegradedTo)
+}
