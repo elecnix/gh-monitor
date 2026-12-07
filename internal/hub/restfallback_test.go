@@ -43,6 +43,21 @@ func mergedPR() *monitor.PullRequest {
 	return pr
 }
 
+// watchWithRESTFallback starts a hub that reads GraphQL through graphql and
+// falls back to rest, subscribes to the test PR, and returns the hub and the
+// subscription. The test's cleanup stops both.
+func watchWithRESTFallback(t *testing.T, graphql FetchFunc, rest RESTFallbackFunc) (*Hub, <-chan backend.Update) {
+	t.Helper()
+	h := New(graphql, nil, time.Hour, nil, WithRESTFallback(rest))
+	t.Cleanup(h.Stop)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
+	t.Cleanup(cancelSub)
+	return h, ch
+}
+
 // updatesUntil reads updates until one satisfies match or the timeout ends,
 // and returns everything read.
 func updatesUntil(t *testing.T, ch <-chan backend.Update, timeout time.Duration, match func(backend.Update) bool) []backend.Update {
@@ -116,22 +131,16 @@ func waitForNotice(t *testing.T, ch <-chan backend.Update, text string) []backen
 // waits for the budget reset. With it, the merge arrives on the next poll.
 func TestPoller_RESTFallbackReportsMergeWhileGraphQLExhausted(t *testing.T) {
 	var graphqlCalls, restCalls int64
-	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+	h, ch := watchWithRESTFallback(t, func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
 		if atomic.AddInt64(&graphqlCalls, 1) == 1 {
 			return commentedPR(), nil
 		}
 		return nil, graphqlRateLimited()
-	}, nil, time.Hour, nil, WithRESTFallback(func(ctx context.Context, id resolver.Identity, prev any) (any, error) {
+	}, func(ctx context.Context, id resolver.Identity, prev any) (any, error) {
 		atomic.AddInt64(&restCalls, 1)
 		assert.NotNil(t, prev, "the fallback gets the last payload, to reuse what REST cannot see")
 		return mergedPR(), nil
-	}))
-	t.Cleanup(h.Stop)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
-	t.Cleanup(cancelSub)
+	})
 	first := collectUpdates(ch, 300*time.Millisecond)
 	require.True(t, hasType(first, monitor.EventFirstPoll))
 
@@ -307,21 +316,15 @@ func TestOnce_RESTFallbackAnswersWhileGraphQLExhausted(t *testing.T) {
 func TestPoller_RESTModeDeclaresItsWindow(t *testing.T) {
 	var graphqlCalls int64
 	var firstGraphQL time.Time
-	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+	h, ch := watchWithRESTFallback(t, func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
 		if atomic.AddInt64(&graphqlCalls, 1) == 1 {
 			firstGraphQL = time.Now()
 			return commentedPR(), nil
 		}
 		return nil, graphqlRateLimited()
-	}, nil, time.Hour, nil, WithRESTFallback(func(ctx context.Context, _ resolver.Identity, _ any) (any, error) {
+	}, func(ctx context.Context, _ resolver.Identity, _ any) (any, error) {
 		return prFixture(nil), nil
-	}))
-	t.Cleanup(h.Stop)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
-	t.Cleanup(cancelSub)
+	})
 	collectUpdates(ch, 300*time.Millisecond)
 
 	// Let the discovery moment differ from the last GraphQL read.
@@ -383,4 +386,39 @@ func TestPoller_SkipsGraphQLForEnterpriseHostWhileHeadersSayExhausted(t *testing
 	got := collectUpdates(ch, 500*time.Millisecond)
 	require.True(t, hasType(got, monitor.EventFirstPoll))
 	assert.Zero(t, atomic.LoadInt64(&graphqlCalls), "the enterprise host's readings say GraphQL is spent")
+}
+
+// TestPoller_RESTModeFromFirstFetchDeclaresItsWindow: a watch that starts while
+// the GraphQL budget is already spent has no successful GraphQL read to start
+// its REST-mode window, but it has a usable lower bound: the moment the poller
+// began watching the PR (issue #265). The old code started the window at the
+// zero lastGraphQL, so the entry notice carried no degraded_from and the
+// recovery notice carried neither degraded_from nor degraded_to, against the
+// DegradedFrom contract in backend/event.go.
+func TestPoller_RESTModeFromFirstFetchDeclaresItsWindow(t *testing.T) {
+	before := time.Now()
+	h, ch := watchWithRESTFallback(t, func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+		return nil, graphqlRateLimited()
+	}, func(ctx context.Context, _ resolver.Identity, _ any) (any, error) {
+		return prFixture(nil), nil
+	})
+
+	entry, ok := noticeContaining(waitForNotice(t, ch, "reading PR state over REST"), "reading PR state over REST")
+	require.True(t, ok, "the first fetch is refused for rate limit, so the watch enters REST mode")
+	require.NotEmpty(t, entry.Event.DegradedFrom, "the entry notice starts the window when the watch began")
+	from, err := time.Parse(time.RFC3339, entry.Event.DegradedFrom)
+	require.NoError(t, err)
+	assert.False(t, from.Before(before.Truncate(time.Second)), "the window never starts before the watch existed")
+	assert.WithinDuration(t, before, from, 2*time.Second)
+	assert.Contains(t, entry.Event.Notice, "since "+entry.Event.DegradedFrom)
+
+	swapFetcher(h, func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
+		return commentedPR(), nil
+	})
+	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
+	exit, ok := noticeContaining(waitForNotice(t, ch, "over GraphQL again"), "over GraphQL again")
+	require.True(t, ok, "GraphQL answering again ends REST mode")
+	assert.Equal(t, entry.Event.DegradedFrom, exit.Event.DegradedFrom, "the recovery declares the window the entry opened")
+	require.NotEmpty(t, exit.Event.DegradedTo, "the recovery closes the window")
+	assert.Contains(t, exit.Event.Notice, "between "+exit.Event.DegradedFrom+" and "+exit.Event.DegradedTo)
 }
