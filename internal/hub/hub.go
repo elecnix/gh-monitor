@@ -422,7 +422,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 		cursorOf:   traits.cursorOf,
 		snapOpts:   snapOpts,
 		snapshotCh: make(chan snapshot, 1),
-		notifCh:    make(chan backend.Update, 4),
+		noticeWake: make(chan struct{}, 1),
 		out:        make(chan backend.Update, 16),
 		done:       make(chan struct{}),
 		resumeID:   opts.ResumeID,
@@ -498,10 +498,7 @@ func (h *Hub) Subscribe(ctx context.Context, t backend.Target, opts backend.Watc
 	// A watcher that joins while the poller reads over REST gets the mode
 	// notice too, since the switch happened before it subscribed.
 	if p.restNotice != nil {
-		select {
-		case sub.notifCh <- backend.Update{Target: monitor.TargetOf(p.identity), Event: *p.restNotice, At: time.Now()}:
-		default:
-		}
+		sub.notify(backend.Update{Target: monitor.TargetOf(p.identity), Event: *p.restNotice, At: time.Now()})
 	}
 	if p.latest != nil && !callerBaselineWon {
 		select {
@@ -2119,10 +2116,11 @@ func (p *poller) applyTier(tier monitor.QueryTier) {
 	p.broadcast(monitor.Event{Type: monitor.EventDegraded, Notice: msg})
 }
 
-// broadcast fans a loop-level event out to every subscriber. Sends are
-// non-blocking: a consumer that has not drained its previous notice drops the
-// intermediate one, which is acceptable for state-change notices (the next
-// tier change or error re-notifies).
+// broadcast fans a loop-level event out to every subscriber. It never blocks
+// on a slow consumer and never drops a notice: each subscriber queues it (see
+// sub.notify). A notice is not repeated later, because the degradation ledger
+// announces an episode once (issue #66), so a dropped declaration would leave
+// the blind window undeclared for its whole length (issue #264).
 func (p *poller) broadcast(ev monitor.Event) {
 	u := backend.Update{
 		Target: monitor.TargetOf(p.identity),
@@ -2133,10 +2131,7 @@ func (p *poller) broadcast(ev monitor.Event) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for s := range p.subs {
-		select {
-		case s.notifCh <- u:
-		default:
-		}
+		s.notify(u)
 	}
 }
 
@@ -2173,8 +2168,8 @@ func labelFor(k pollerKey, id resolver.Identity) string {
 // sub is one consumer's handle: its own distillation (raw payload → status
 // with this consumer's snapshot options), its own diff engine (a consume
 // closure over one of the monitor package's per-kind consumers), a buffered
-// snapshot inbox, a channel for loop-level notices (degraded / tier-shed),
-// and an output channel of updates.
+// snapshot inbox, a queue of loop-level notices (degraded / tier-shed), and
+// an output channel of updates.
 type sub struct {
 	// mu guards handle and snapOpts, the state mutated after creation: loop's
 	// Consume, ExportState's baseline read and takeResume's restore on the
@@ -2186,7 +2181,11 @@ type sub struct {
 	cursorOf   func(raw any) string
 	snapOpts   monitor.SnapshotOptions
 	snapshotCh chan snapshot
-	notifCh    chan backend.Update
+	// noticeMu guards notices, the loop-level notices waiting for loop to
+	// send them. noticeWake (capacity 1) tells loop the queue is not empty.
+	noticeMu   sync.Mutex
+	notices    []backend.Update
+	noticeWake chan struct{}
 	out        chan backend.Update
 	done       chan struct{}
 	resumeID   string
@@ -2213,10 +2212,54 @@ func (s *sub) setSnapOpts(change func(*monitor.SnapshotOptions)) {
 	change(&s.snapOpts)
 }
 
+// notify queues a loop-level notice for loop to send, without blocking the
+// poller. The queue has no fixed bound, because a bounded one has to drop a
+// notice when it is full, and no later notice repeats a dropped one (issue
+// #264). Its growth is bounded in practice: every notice is a state change
+// (an episode starting or ending, a tier or mode change, a broker
+// transition), never one per poll, and a consumer that stops reading for good
+// ends its watch, which closes done.
+func (s *sub) notify(u backend.Update) {
+	s.noticeMu.Lock()
+	s.notices = append(s.notices, u)
+	s.noticeMu.Unlock()
+	select {
+	case s.noticeWake <- struct{}{}:
+	default:
+	}
+}
+
+// sendNotices sends every queued notice to out, oldest first. It returns
+// false when done closed before all of them were sent.
+func (s *sub) sendNotices() bool {
+	s.noticeMu.Lock()
+	pending := s.notices
+	s.notices = nil
+	s.noticeMu.Unlock()
+	for _, u := range pending {
+		// Loop-level notices (degraded, tier-shed) pass straight through.
+		u.Source = backend.SourceHub
+		select {
+		case s.out <- u:
+		case <-s.done:
+			return false
+		}
+	}
+	return true
+}
+
 func (s *sub) loop() {
 	for {
 		select {
 		case snap, ok := <-s.snapshotCh:
+			// The poller queues a notice before it hands over the snapshot
+			// that follows it, so sending the queue first keeps the order:
+			// a recovery notice reaches the consumer before the fresh
+			// snapshot, never after it (issues #99, #102).
+			if !s.sendNotices() {
+				close(s.out)
+				return
+			}
 			if !ok {
 				close(s.out)
 				return
@@ -2263,12 +2306,10 @@ func (s *sub) loop() {
 				close(s.out)
 				return
 			}
-		case u := <-s.notifCh:
-			// Loop-level notices (degraded, tier-shed) pass straight through.
-			u.Source = backend.SourceHub
-			select {
-			case s.out <- u:
-			case <-s.done:
+		case <-s.noticeWake:
+			if !s.sendNotices() {
+				close(s.out)
+				return
 			}
 		case <-s.done:
 			close(s.out)
