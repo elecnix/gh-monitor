@@ -562,10 +562,7 @@ func (h *Hub) Refresh(id resolver.Identity) error {
 	if p == nil {
 		return nil
 	}
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+	wakeOnce(p.wake)
 	return nil
 }
 
@@ -595,10 +592,7 @@ func (p *poller) requestFetch(via string) {
 		p.pendingVia = via
 	}
 	p.mu.Unlock()
-	select {
-	case p.wake <- struct{}{}:
-	default:
-	}
+	wakeOnce(p.wake)
 }
 
 // RefreshPR is Refresh restricted (by name) to pull-request identities.
@@ -855,10 +849,7 @@ func (h *Hub) wakeAll() {
 	}
 	h.mu.Unlock()
 	for _, p := range pollers {
-		select {
-		case p.wake <- struct{}{}:
-		default:
-		}
+		wakeOnce(p.wake)
 	}
 }
 
@@ -2212,6 +2203,16 @@ func (s *sub) setSnapOpts(change func(*monitor.SnapshotOptions)) {
 	change(&s.snapOpts)
 }
 
+// wakeOnce signals ch without blocking. ch has capacity 1, so a signal
+// already pending covers this one: the reader drains all queued work per
+// signal.
+func wakeOnce(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
 // notify queues a loop-level notice for loop to send, without blocking the
 // poller. The queue has no fixed bound, because a bounded one has to drop a
 // notice when it is full, and no later notice repeats a dropped one (issue
@@ -2223,10 +2224,7 @@ func (s *sub) notify(u backend.Update) {
 	s.noticeMu.Lock()
 	s.notices = append(s.notices, u)
 	s.noticeMu.Unlock()
-	select {
-	case s.noticeWake <- struct{}{}:
-	default:
-	}
+	wakeOnce(s.noticeWake)
 }
 
 // sendNotices sends every queued notice to out, oldest first. It returns

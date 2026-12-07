@@ -21,24 +21,12 @@ import (
 // consumer is not reading, so a lossy fan-out would drop some of them.
 const floodNotices = 40
 
-// drainUntilQuiet reads ch until no update arrives for quiet.
-func drainUntilQuiet(t *testing.T, ch <-chan backend.Update, quiet time.Duration) []backend.Update {
+// readAll reads every update that arrives within window. The window is how
+// long the test waits to prove that nothing further, such as a duplicate
+// notice, arrives.
+func readAll(t *testing.T, ch <-chan backend.Update, window time.Duration) []backend.Update {
 	t.Helper()
-	var got []backend.Update
-	deadline := time.After(10 * time.Second)
-	for {
-		select {
-		case u, ok := <-ch:
-			if !ok {
-				return got
-			}
-			got = append(got, u)
-		case <-time.After(quiet):
-			return got
-		case <-deadline:
-			t.Fatal("the subscription never went quiet")
-		}
-	}
+	return updatesUntil(t, ch, window, func(backend.Update) bool { return false })
 }
 
 // TestPoller_SlowConsumerStillReceivesEveryDegradedNotice covers issue #264.
@@ -78,7 +66,7 @@ func TestPoller_SlowConsumerStillReceivesEveryDegradedNotice(t *testing.T) {
 	// The first fetch succeeds, so the failure below opens a blind window.
 	require.Eventually(t, func() bool { return calls.Load() >= 1 },
 		asyncDeadline, 5*time.Millisecond, "the first fetch must run")
-	_ = drainUntilQuiet(t, ch, 100*time.Millisecond)
+	_ = readAll(t, ch, 200*time.Millisecond)
 
 	// The consumer stops reading. Fill its buffers, then fail twice with the
 	// same error: the second failure is the same episode and announces
@@ -93,7 +81,7 @@ func TestPoller_SlowConsumerStillReceivesEveryDegradedNotice(t *testing.T) {
 			asyncDeadline, 5*time.Millisecond, "failing fetch %d must run", want)
 	}
 
-	got := drainUntilQuiet(t, ch, 300*time.Millisecond)
+	got := readAll(t, ch, 500*time.Millisecond)
 	var floods, declarations int
 	for _, u := range got {
 		switch {
@@ -119,7 +107,7 @@ func TestPoller_SlowConsumerStillReceivesEveryDegradedNotice(t *testing.T) {
 	require.Eventually(t, func() bool { return calls.Load() >= 4 },
 		asyncDeadline, 5*time.Millisecond, "the recovering fetch must run")
 
-	got = drainUntilQuiet(t, ch, 300*time.Millisecond)
+	got = readAll(t, ch, 500*time.Millisecond)
 	floods = 0
 	recoveryAt, snapshotAt := -1, -1
 	recoveries := 0
