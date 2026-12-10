@@ -300,23 +300,29 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 			})
 		}
 	}
-	return suites, status, settled(suites, status), nil
+	return suites, status, confirmsGreen(suites, status), nil
 }
 
-// settled reports whether a confirmation read found nothing still moving:
-// every check suite completed and every commit status final. Only such a
-// read may be reused for the same runs. A queued suite without runs, or a
-// pending status, can still conclude without changing any check run, and a
-// reused read would keep reporting the state it first saw.
-func settled(suites SuiteNodes, status *CommitStatus) bool {
+// confirmsGreen reports whether a confirmation read may be reused for the
+// same check runs: every suite completed without failing, and every commit
+// status final and passing. A queued suite without runs, a pending status or
+// a failing one can change without touching any check run, so a reused read
+// would keep reporting the state it first saw. A retried external check can
+// post a new status at the same head, and the watch has to see that pass.
+func confirmsGreen(suites SuiteNodes, status *CommitStatus) bool {
 	for _, s := range suites.Nodes {
 		if s.Status != "COMPLETED" {
+			return false
+		}
+		switch s.Conclusion {
+		case "", "SUCCESS", "NEUTRAL", "SKIPPED":
+		default:
 			return false
 		}
 	}
 	if status != nil {
 		for _, c := range status.Contexts {
-			if c.State == "PENDING" || c.State == "EXPECTED" {
+			if c.State != "SUCCESS" {
 				return false
 			}
 		}

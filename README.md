@@ -337,7 +337,9 @@ Once every run has passed, the read confirms green with the combined commit stat
 
 A listing that stops short of its total marks the green `green_unverified`, as a GraphQL read does.
 
-A later poll of the same head whose runs are unchanged reuses that confirmation, once it found every suite completed and every status final. A new head costs one more call, for its commit message.
+A later poll of the same head whose runs are unchanged reuses that confirmation, once that read found every suite completed without failing and every status final and passing.
+
+The next poll reads again when the confirmation found a failure, because a retried external check can post a new status at the same head without changing any check run. A new head costs one more call, for its commit message.
 
 The daemon stops polling before it spends the account's last requests. When the REST budget or the GraphQL budget has fewer than 500 requests left, every watch leaves that budget alone. Under the REST floor every watch pauses. Under the GraphQL floor a PR watch reads over REST, as in REST mode, while REST stays above its floor, and a watch on any other target that needs GraphQL pauses.
 
