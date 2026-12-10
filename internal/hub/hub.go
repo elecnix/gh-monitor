@@ -1587,6 +1587,15 @@ func (p *poller) run() {
 			via := p.pendingVia
 			p.pendingVia = ""
 			p.mu.Unlock()
+			if trailing != nil {
+				// A trailing fetch is armed, perhaps already due while a
+				// fetch ran past the window: this wake joins it, so the two
+				// never read the PR back to back.
+				if trailingVia == "" {
+					trailingVia = via
+				}
+				continue
+			}
 			if wakeDebounce > 0 && !lastWake.IsZero() {
 				if since := time.Since(lastWake); since < wakeDebounce {
 					// Inside the window: merge into the trailing fetch. The

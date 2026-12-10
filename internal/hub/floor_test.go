@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -224,4 +225,60 @@ func TestSharedPoller_ManyWatchesOnOnePRCostOneFetch(t *testing.T) {
 	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
 	time.Sleep(300 * time.Millisecond)
 	assert.EqualValues(t, before+1, atomic.LoadInt64(&fetches), "one wake on a PR five watches share costs one read")
+}
+
+// TestWakeDebounce_DueTrailingAndAWakeReadOnce: a timer fetch runs past the
+// window while a trailing fetch is armed and a wake waits. When the fetch
+// returns, both are ready, and the poller must read once, not twice back to
+// back. The select between them is random, so the case runs several times.
+// The fetch that returns starts at index 2, the timer fetch that held the
+// loop, so the gaps after it show whether two fetches ran back to back.
+func TestWakeDebounce_DueTrailingAndAWakeReadOnce(t *testing.T) {
+	for round := 0; round < 6; round++ {
+		window := 400 * time.Millisecond
+		var (
+			mu     sync.Mutex
+			starts []time.Time
+		)
+		release := make(chan struct{})
+		var calls int64
+		h := New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+			n := atomic.AddInt64(&calls, 1)
+			mu.Lock()
+			starts = append(starts, time.Now())
+			mu.Unlock()
+			if n == 3 {
+				<-release // the timer fetch outlasts the window
+			}
+			return prFixture(nil), nil
+		}, nil, 100*time.Millisecond, nil, WithWakeDebounce(window))
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, cancelSub := h.SubscribePR(ctx, testHubTarget(), testHubOpts())
+		require.True(t, hasType(collectUpdates(ch, 50*time.Millisecond), monitor.EventFirstPoll))
+		id := monitor.IdentityOf(testHubTarget())
+
+		require.NoError(t, h.RefreshPR(id)) // fetch 2, opens the window
+		time.Sleep(20 * time.Millisecond)
+		require.NoError(t, h.RefreshPR(id)) // arms the trailing fetch
+		time.Sleep(window + 100*time.Millisecond)
+		require.EqualValues(t, 3, atomic.LoadInt64(&calls), "the timer fetch is running and holds the loop")
+		require.NoError(t, h.RefreshPR(id)) // waits beside the due trailing
+		time.Sleep(50 * time.Millisecond)
+		close(release)
+		time.Sleep(window / 2)
+
+		mu.Lock()
+		after := append([]time.Time(nil), starts[2:]...)
+		mu.Unlock()
+		// Timer fetches come about 100 ms apart. The double read starts its
+		// second fetch the moment the first returns.
+		for i := 1; i < len(after); i++ {
+			gap := after[i].Sub(after[i-1])
+			assert.GreaterOrEqual(t, gap, 20*time.Millisecond,
+				"round %d: fetches %d and %d read back to back", round, i+2, i+3)
+		}
+		cancelSub()
+		cancel()
+		h.Stop()
+	}
 }
