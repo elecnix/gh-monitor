@@ -337,7 +337,7 @@ Once every run has passed, the read confirms green with the combined commit stat
 
 A listing that stops short of its total marks the green `green_unverified`, as a GraphQL read does.
 
-A later poll of the same head whose runs are unchanged reuses that confirmation, once that read found every suite completed without failing and every status final and passing.
+A later poll of the same head whose runs are unchanged reuses that confirmation for five minutes. The read it reuses found every suite completed without failing and every status final and passing. After that window the next poll pays the confirmation calls again, so the watch reports a status re-posted at the same head within five minutes.
 
 The next poll reads again when the confirmation found a failure, because a retried external check can post a new status at the same head without changing any check run. A new head costs one more call, for its commit message.
 

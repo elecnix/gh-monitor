@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/elecnix/gh-monitor/internal/ghcli"
 )
@@ -171,7 +172,9 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 	}
 	details.CheckSuites = suites
 	details.Status = status
-	details.restConfirmed = confirmed
+	if confirmed {
+		details.restConfirmedAt = time.Now()
+	}
 
 	pr.Commits.Nodes = []Commit{{Commit: details}}
 	return pr, nil
@@ -250,7 +253,7 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 	if !runsAllowGreen(runs.CheckRuns) {
 		return finish(0), nil, false, nil
 	}
-	if known, knownStatus, ok := confirmedChecks(prev, sha, out); ok {
+	if known, knownStatus, ok := confirmedChecks(prev, sha, out, time.Now()); ok {
 		if runsTruncated && known.TotalCount <= len(known.Nodes) {
 			known.TotalCount = len(known.Nodes) + 1
 		}
@@ -347,13 +350,25 @@ func runsAllowGreen(runs []restCheckRun) bool {
 	return true
 }
 
+// restConfirmTTL bounds how long a green confirmation stands. A commit
+// status or a runless suite can change at the same head without any check
+// run changing, so a reused confirmation is blind to that; once the window
+// ends, the next read pays the confirmation calls again.
+const restConfirmTTL = 5 * time.Minute
+
+// freshConfirmation reports whether a confirmation made at at still stands.
+func freshConfirmation(at, now time.Time) bool {
+	return !at.IsZero() && now.Sub(at) < restConfirmTTL
+}
+
 // confirmedChecks returns prev's check suites and commit status when prev is
-// a REST payload for the same head commit that confirmed green, and whose
-// check runs match fresh's: the same names, statuses and conclusions. Such a
-// payload already read the suites and statuses this head's green depends on.
-func confirmedChecks(prev *PullRequest, sha string, fresh SuiteNodes) (SuiteNodes, *CommitStatus, bool) {
+// a REST payload for the same head commit that confirmed green within
+// restConfirmTTL, and whose check runs match fresh's: the same names,
+// statuses and conclusions. Such a payload already read the suites and
+// statuses this head's green depends on.
+func confirmedChecks(prev *PullRequest, sha string, fresh SuiteNodes, now time.Time) (SuiteNodes, *CommitStatus, bool) {
 	known, ok := headCommit(prev)
-	if !ok || known.Oid != sha || !known.restConfirmed {
+	if !ok || known.Oid != sha || !freshConfirmation(known.restConfirmedAt, now) {
 		return SuiteNodes{}, nil, false
 	}
 	if !sameRuns(known.CheckSuites, fresh) {

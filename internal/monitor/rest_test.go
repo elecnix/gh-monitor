@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elecnix/gh-monitor/internal/ghcli"
 
@@ -401,7 +402,7 @@ func TestFetchPRViaREST_ChangedRunsConfirmAgain(t *testing.T) {
 			{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"},
 		}},
 	}}}
-	prev.Commits.Nodes[0].Commit.restConfirmed = true
+	prev.Commits.Nodes[0].Commit.restConfirmedAt = time.Now()
 	_, err := (&Service{API: greenRunsAPI(t, served)}).FetchPRViaREST("o", "r", 7, prev)
 	require.NoError(t, err)
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the runs now include lint, so green is confirmed again")
@@ -438,7 +439,7 @@ func TestFetchPRViaREST_UnsettledConfirmationIsReadAgain(t *testing.T) {
 
 	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
 	require.NoError(t, err)
-	assert.False(t, first.Commits.Nodes[0].Commit.restConfirmed, "a queued suite or pending status settles nothing")
+	assert.True(t, first.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a queued suite or pending status settles nothing")
 
 	suiteState["status"], suiteState["conclusion"] = "completed", "failure"
 	statusState = "success"
@@ -447,7 +448,7 @@ func TestFetchPRViaREST_UnsettledConfirmationIsReadAgain(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the unsettled read is read again")
 	assert.Equal(t, []string{"Third Party"}, Snapshot(second, SnapshotOptions{}).FailingChecks)
-	assert.False(t, second.Commits.Nodes[0].Commit.restConfirmed, "a failing suite is read again too")
+	assert.True(t, second.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a failing suite is read again too")
 }
 
 // TestFetchPRViaREST_FailingStatusIsReadAgainUntilItPasses: a retried
@@ -473,7 +474,7 @@ func TestFetchPRViaREST_FailingStatusIsReadAgainUntilItPasses(t *testing.T) {
 	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
 	require.NoError(t, err)
 	assert.Equal(t, []string{"ext-ci"}, Snapshot(first, SnapshotOptions{}).FailingChecks)
-	assert.False(t, first.Commits.Nodes[0].Commit.restConfirmed, "a failing confirmation is not reused")
+	assert.True(t, first.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a failing confirmation is not reused")
 
 	clear(served)
 	second, err := svc.FetchPRViaREST("o", "r", 7, first)
@@ -484,5 +485,23 @@ func TestFetchPRViaREST_FailingStatusIsReadAgainUntilItPasses(t *testing.T) {
 	third, err := svc.FetchPRViaREST("o", "r", 7, second)
 	require.NoError(t, err)
 	assert.Empty(t, Snapshot(third, SnapshotOptions{}).FailingChecks, "the retried check passed")
-	assert.True(t, third.Commits.Nodes[0].Commit.restConfirmed)
+	assert.False(t, third.Commits.Nodes[0].Commit.restConfirmedAt.IsZero())
+}
+
+// TestFetchPRViaREST_StaleConfirmationIsReadAgain: a green confirmation
+// stands for restConfirmTTL. After it, the next read pays the suites and
+// statuses again, so a status re-posted at the same head is seen.
+func TestFetchPRViaREST_StaleConfirmationIsReadAgain(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+
+	prev := first
+	prev.Commits.Nodes[0].Commit.restConfirmedAt = time.Now().Add(-restConfirmTTL - time.Second)
+	clear(served)
+	_, err = svc.FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "a stale confirmation is read again")
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
 }
