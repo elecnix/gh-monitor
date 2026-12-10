@@ -315,6 +315,13 @@ type CommitDetails struct {
 	Authors         GitActorNodes `json:"authors"`
 	CheckSuites     SuiteNodes    `json:"checkSuites"`
 	Status          *CommitStatus `json:"status"`
+
+	// restConfirmed marks a REST read that read this commit's check suites
+	// and commit statuses, or reused such a read, to confirm green. A later
+	// REST read of the same head with the same check runs reuses them
+	// (restChecks). No GraphQL payload sets it, so the first REST read after
+	// GraphQL confirms for itself.
+	restConfirmed bool
 }
 
 type GitActorNodes struct {

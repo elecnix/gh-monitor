@@ -105,9 +105,12 @@ func TestFetchPRViaREST_ReportsMergeHeadAndChecks(t *testing.T) {
 
 	st := Snapshot(pr, SnapshotOptions{Tier: TierStatus})
 	assert.True(t, st.Merged)
-	assert.ElementsMatch(t, []string{"build", "ext-ci"}, st.FailingChecks)
-	assert.Equal(t, []string{"Other CI"}, st.PendingChecks, "a pending suite is reported by its app name, as over GraphQL")
+	assert.Equal(t, []string{"build"}, st.FailingChecks,
+		"a failing run already rules out green, so the commit statuses are not read")
+	assert.NotEmpty(t, st.PendingChecks, "the in-progress run keeps CI pending")
 	assert.Contains(t, st.SuccessfulChecks, "lint")
+	assert.Zero(t, served["repos/o/r/commits/bbbbbbb/check-suites"])
+	assert.Zero(t, served["repos/o/r/commits/bbbbbbb/status"])
 	assert.Equal(t, "bbbbbbb", st.LastCommit.Oid)
 	assert.Equal(t, "Fix the parser", st.LastCommit.MessageHeadline)
 	assert.Equal(t, "nick", st.LastCommit.Author)
@@ -244,7 +247,7 @@ func TestFetchPRViaREST_TruncatedRunsMarkTheSnapshot(t *testing.T) {
 	pr, err := (&Service{API: api}).FetchPRViaREST("o", "r", 7, knownHead())
 	require.NoError(t, err)
 	st := Snapshot(pr, SnapshotOptions{})
-	assert.True(t, st.TruncatedSuites, "500 of 600 runs read is an incomplete payload")
+	assert.True(t, st.TruncatedSuites, "100 of 600 runs read is an incomplete payload")
 	assert.True(t, ciAllGreen(st), "green as far as the read went, and reported unverified, not withheld")
 }
 
@@ -308,4 +311,95 @@ func TestFetchPRViaREST_StartupFailureSurvivesAFailedNaming(t *testing.T) {
 	failing := Snapshot(pr, SnapshotOptions{}).FailingChecks
 	require.Len(t, failing, 1)
 	assert.Contains(t, failing[0], "never started")
+}
+
+func totalReads(served map[string]int) int {
+	n := 0
+	for _, c := range served {
+		n += c
+	}
+	return n
+}
+
+// TestFetchPRViaREST_UnfinishedChecksCostTwoReads: while a check run fails or
+// is still running, CI cannot be green, so a poll reads the pull request and
+// one page of check runs, and nothing else. REST mode runs on the account's
+// shared REST budget, which other tools need for merges and pull requests.
+func TestFetchPRViaREST_UnfinishedChecksCostTwoReads(t *testing.T) {
+	served := map[string]int{}
+	api := restPRAPI(t, map[string]any{
+		"state": "open", "merged": false, "mergeable": true, "mergeable_state": "clean",
+		"head": map[string]any{"sha": "bbbbbbb"},
+	}, served)
+	prev := &PullRequest{State: "OPEN", Commits: CommitNodes{Nodes: []Commit{{Commit: CommitDetails{Oid: "bbbbbbb"}}}}}
+
+	pr, err := (&Service{API: api}).FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 2, totalReads(served), "reads: %v", served)
+	assert.Equal(t, 1, served["repos/o/r/pulls/7"])
+	assert.Equal(t, 1, served["repos/o/r/commits/bbbbbbb/check-runs"])
+	assert.Contains(t, Snapshot(pr, SnapshotOptions{}).FailingChecks, "build")
+}
+
+// greenRunsAPI serves an open PR at head ccccccc whose check runs all passed,
+// with a failing commit status that only the status endpoint reveals.
+func greenRunsAPI(t *testing.T, served map[string]int) *fakeAPI {
+	t.Helper()
+	return &fakeAPI{restFunc: func(method, path string, _ map[string]string, _ interface{}, result interface{}) error {
+		base, _, _ := strings.Cut(path, "?")
+		served[base]++
+		switch base {
+		case "repos/o/r/pulls/7":
+			return assign(result, map[string]any{"state": "open", "merged": false, "mergeable": true,
+				"mergeable_state": "clean", "head": map[string]any{"sha": "ccccccc"}})
+		case "repos/o/r/commits/ccccccc":
+			return assign(result, map[string]any{"commit": map[string]any{"message": "h", "author": map[string]any{"name": "N"}}})
+		case "repos/o/r/commits/ccccccc/check-runs":
+			return assign(result, map[string]any{"total_count": 2, "check_runs": []map[string]any{
+				actionsRun("test", 3), actionsRun("lint", 3)}})
+		case "repos/o/r/commits/ccccccc/check-suites":
+			return assign(result, map[string]any{"total_count": 1, "check_suites": []map[string]any{
+				suite(3, "GitHub Actions", "github-actions", "completed", "success")}})
+		case "repos/o/r/commits/ccccccc/status":
+			return assign(result, map[string]any{"state": "failure", "statuses": []map[string]any{
+				{"state": "failure", "context": "ext-ci", "description": "broke", "target_url": "https://ci.example.test"}}})
+		}
+		return fmt.Errorf("unexpected REST path %s", path)
+	}}
+}
+
+// TestFetchPRViaREST_GreenRunsAreConfirmedOncePerHead: when every check run
+// passed, the read confirms green with the check suites and the commit
+// statuses, which can still fail it. The next poll of the same head with the
+// same runs reuses that confirmation and costs two reads again.
+func TestFetchPRViaREST_GreenRunsAreConfirmedOncePerHead(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	assert.Equal(t, 4, totalReads(served), "pull, runs, suites and statuses: %v", served)
+	assert.Equal(t, []string{"ext-ci"}, Snapshot(first, SnapshotOptions{}).FailingChecks)
+
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, 2, totalReads(served), "an unchanged green head reuses its confirmation: %v", served)
+	assert.Equal(t, []string{"ext-ci"}, Snapshot(second, SnapshotOptions{}).FailingChecks,
+		"the reused statuses still fail CI")
+}
+
+// TestFetchPRViaREST_ChangedRunsConfirmAgain: a previous payload whose runs
+// differ from the current ones (here, still running) is no confirmation.
+func TestFetchPRViaREST_ChangedRunsConfirmAgain(t *testing.T) {
+	served := map[string]int{}
+	prev := knownHead()
+	prev.Commits.Nodes[0].Commit.CheckSuites = SuiteNodes{TotalCount: 1, Nodes: []CheckSuite{{
+		Status:    "IN_PROGRESS",
+		CheckRuns: RunNodes{TotalCount: 1, Nodes: []CheckRun{{Name: "test", Status: "IN_PROGRESS"}}},
+	}}}
+	_, err := (&Service{API: greenRunsAPI(t, served)}).FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"])
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
 }

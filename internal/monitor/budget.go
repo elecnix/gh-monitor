@@ -30,9 +30,8 @@ import (
 type BudgetGuard struct {
 	svc *Service
 
-	// checkEvery bounds how often the guard re-reads rate_limit. Each read is
-	// one REST call, so refreshing at most every 30s keeps the advisory
-	// overhead trivial even for a 10s-interval watcher.
+	// checkEvery bounds how often the guard re-reads rate_limit: at most
+	// once a minute, shared by every poller in the process.
 	checkEvery time.Duration
 
 	// base is the watcher's normal poll interval; the stretch is derived from
@@ -66,7 +65,7 @@ type BudgetGuard struct {
 func NewBudgetGuard(svc *Service, base time.Duration) *BudgetGuard {
 	g := &BudgetGuard{
 		svc:               svc,
-		checkEvery:        30 * time.Second,
+		checkEvery:        time.Minute,
 		base:              base,
 		thresholdFraction: 0.10,
 		maxStretch:        maxIdleInterval,
@@ -255,13 +254,7 @@ func (g *BudgetGuard) GraphQLRemaining(now time.Time) (remaining, limit int, ok 
 	if g.svc == nil {
 		return 0, 0, false
 	}
-	if g.lastCheck.IsZero() || now.Sub(g.lastCheck) >= g.checkEvery {
-		rl, err := g.svc.fetchRateLimit()
-		if err == nil && rl != nil {
-			g.cached = rl
-			g.lastCheck = now
-		}
-	}
+	g.refreshRateLimitLocked(now)
 	if g.cached == nil {
 		return 0, 0, false
 	}
@@ -278,4 +271,103 @@ func IsQueryCostError(err error) bool {
 			(strings.Contains(msg, "query") && strings.Contains(msg, "exceeded"))
 	}
 	return false
+}
+
+// RateFloor is the remaining count, on the REST (core) or the GraphQL budget,
+// below which every poller stops. Both budgets belong to the whole account:
+// the agents and people who merge, open pull requests and push share them with
+// the monitor. A fleet of watchers that polls a budget down to zero locks
+// them out until the reset, so the monitor stops first and leaves them this
+// much.
+const RateFloor = 500
+
+// floorFreshness is how old a header reading may be and still stand for the
+// account's budget. Other tools spend the same budget, so an old reading from
+// the monitor's own calls can overstate what is left.
+const floorFreshness = time.Minute
+
+// FloorReading is one budget's standing against RateFloor.
+type FloorReading struct {
+	// Low is true while the budget is under RateFloor.
+	Low bool
+	// Remaining is the budget's last-known remaining count.
+	Remaining int
+	// Until is the budget's reset, when Low lifts.
+	Until time.Time
+}
+
+// FloorState is the answer of FloorPause: the REST (core) budget and the
+// GraphQL budget, each against RateFloor.
+type FloorState struct {
+	Core    FloorReading
+	GraphQL FloorReading
+}
+
+// FloorPause reports, for host (the guard's own host when empty), whether
+// the REST budget and the GraphQL budget are under RateFloor, and when each
+// resets. A caller makes no read that spends a budget under the floor.
+//
+// A header reading of the current window, no older than floorFreshness,
+// answers first. Without one, the guard reads GET /rate_limit, which no
+// budget counts, at most once per checkEvery for every caller together, and
+// only for its own host. A budget with neither answer is not low: a blind
+// guard must not guess.
+func (g *BudgetGuard) FloorPause(host string, now time.Time) FloorState {
+	if g == nil {
+		return FloorState{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" {
+		host = g.host
+	}
+	read := func(resource string) FloorReading {
+		remaining, reset, ok := g.floorReadingLocked(host, resource, now)
+		if !ok || remaining >= RateFloor || !now.Before(reset) {
+			return FloorReading{}
+		}
+		return FloorReading{Low: true, Remaining: remaining, Until: reset}
+	}
+	return FloorState{Core: read("core"), GraphQL: read("graphql")}
+}
+
+// floorReadingLocked returns the remaining count and reset of one budget, from
+// a fresh header reading or from the shared GET /rate_limit answer. The
+// caller holds g.mu.
+func (g *BudgetGuard) floorReadingLocked(host, resource string, now time.Time) (int, time.Time, bool) {
+	if g.observed != nil {
+		r, ok := g.observed.Latest(host, resource)
+		if ok && !r.Reset.IsZero() && now.Before(r.Reset) && now.Sub(r.ObservedAt) < floorFreshness {
+			return r.Remaining, r.Reset, true
+		}
+	}
+	if g.svc == nil || host != g.host {
+		return 0, time.Time{}, false
+	}
+	g.refreshRateLimitLocked(now)
+	if g.cached == nil {
+		return 0, time.Time{}, false
+	}
+	rr := g.cached.Resources.Core
+	if resource == "graphql" {
+		rr = g.cached.Resources.GraphQL
+	}
+	if rr.Reset == 0 {
+		return 0, time.Time{}, false
+	}
+	return rr.Remaining, time.Unix(rr.Reset, 0), true
+}
+
+// refreshRateLimitLocked reads GET /rate_limit into the cache unless the
+// cache is younger than checkEvery. The caller holds g.mu.
+func (g *BudgetGuard) refreshRateLimitLocked(now time.Time) {
+	if !g.lastCheck.IsZero() && now.Sub(g.lastCheck) < g.checkEvery {
+		return
+	}
+	rl, err := g.svc.fetchRateLimit()
+	if err == nil && rl != nil {
+		g.cached = rl
+		g.lastCheck = now
+	}
 }

@@ -1388,6 +1388,10 @@ type poller struct {
 	budget   *monitor.BudgetGuard
 	ruleset  *monitor.RulesetChecks // fetched once at PR poller start; nil until fetched
 
+	// floorUntil is the reset a rate-limit floor pause waits for, zero while
+	// polling runs (holdForFloor). Guarded by mu.
+	floorUntil time.Time
+
 	// started records that run() is going. A poller restored from a handoff
 	// (issue #73) exists before any subscriber does; it starts, like a fresh
 	// one, when its first subscriber arrives. Guarded by hub.mu.
@@ -1578,7 +1582,16 @@ func (p *poller) nextDelay() time.Duration {
 	p.mu.Lock()
 	noChange := p.noChange
 	interval := p.interval
+	floorUntil := p.floorUntil
 	p.mu.Unlock()
+
+	if !floorUntil.IsZero() {
+		// Paused under the rate-limit floor: the next tick is the reset,
+		// spread a little so the fleet's catch-up reads do not land together.
+		if wait := floorUntil.Sub(p.hub.now()); wait > 0 {
+			return wait + monitor.Jittered(floorCatchUpSpread)
+		}
+	}
 
 	ceiling := p.hub.effectiveIdleCeiling()
 	_, brokerCap := p.hub.BrokerHealthy()
@@ -1773,6 +1786,10 @@ func (p *poller) fetchWithVia(via string) {
 	p.mu.Lock()
 	p.via = via
 	p.mu.Unlock()
+	floor := p.budget.FloorPause(p.identity.Host, p.hub.now())
+	if p.holdForFloor(floor) {
+		return
+	}
 	p.hub.mu.Lock()
 	fetch := p.hub.fetch
 	p.hub.mu.Unlock()
@@ -1794,6 +1811,13 @@ func (p *poller) fetchWithVia(via string) {
 	// until a reset time, a GraphQL call can only fail. Read over REST
 	// without making it.
 	if p.canUseREST() {
+		// Under the floor, GraphQL is left to the account's other users the
+		// same way a spent budget is: the PR is read over REST, which
+		// holdForFloor let through only while REST is above the floor.
+		if floor.GraphQL.Low {
+			p.fetchViaREST(ctx, floor.GraphQL.Until, via)
+			return
+		}
 		if resetAt, exhausted := p.budget.GraphQLExhausted(p.identity.Host, time.Now()); exhausted {
 			p.fetchViaREST(ctx, resetAt, via)
 			return
@@ -1873,6 +1897,71 @@ func (p *poller) reportFailure(surface string, err error) {
 	p.mu.Lock()
 	p.errBackoff = monitor.NextErrBackoff(p.errBackoff, p.interval)
 	p.mu.Unlock()
+}
+
+// floorCatchUpSpread is the delay after a budget reset before a paused
+// poller's catch-up read, jittered so the pollers do not all read at once.
+const floorCatchUpSpread = 15 * time.Second
+
+// holdForFloor reports whether this fetch must not run because it would spend
+// a budget under monitor.RateFloor, and records the reset to wait for. Every
+// fetch passes through it, a wake's included: a broker event that arrives
+// while the account's budget is nearly spent would spend the rest.
+//
+// A REST budget under the floor stops every fetch: the REST fallback, a
+// workflow run's read and the annotation counts of a GraphQL read all spend
+// it. A GraphQL budget under the floor stops the fetches that need GraphQL; a
+// PR watch reads over REST instead (fetchWithVia), and a workflow run needs
+// no GraphQL at all.
+//
+// The pause is announced once when it starts and once when it ends, so a
+// paused watch is never mistaken for a quiet one. The first fetch after the
+// reset is the catch-up read: it reads every surface again and reports what
+// changed during the pause.
+func (p *poller) holdForFloor(floor monitor.FloorState) bool {
+	var (
+		why    monitor.FloorReading
+		budget string
+	)
+	needsGraphQL := p.key.kind != backend.KindRun && !p.canUseREST()
+	switch {
+	case floor.Core.Low:
+		why, budget = floor.Core, "REST"
+		if needsGraphQL && floor.GraphQL.Low && floor.GraphQL.Until.After(why.Until) {
+			why, budget = floor.GraphQL, "GraphQL"
+		}
+	case floor.GraphQL.Low && needsGraphQL:
+		why, budget = floor.GraphQL, "GraphQL"
+	}
+
+	p.mu.Lock()
+	wasPaused := !p.floorUntil.IsZero()
+	p.floorUntil = why.Until
+	p.mu.Unlock()
+	switch {
+	case why.Low && !wasPaused:
+		fmt.Fprintf(os.Stderr, "gh-monitor: %s: %s budget at %d, under the floor of %d: polling paused until %s\n",
+			p.label(), budget, why.Remaining, monitor.RateFloor, why.Until.UTC().Format(time.RFC3339))
+		p.broadcast(floorPauseNotice(p.label(), budget, why))
+	case !why.Low && wasPaused:
+		p.broadcast(monitor.Event{
+			Type:   monitor.EventDegraded,
+			Notice: fmt.Sprintf("✅ polling resumed on %s after the budget reset. This read catches up on the paused window", p.label()),
+		})
+	}
+	return why.Low
+}
+
+// floorPauseNotice is the degraded notice that starts a rate-limit floor
+// pause on the target at label, caused by budget ("REST" or "GraphQL").
+func floorPauseNotice(label, budget string, why monitor.FloorReading) monitor.Event {
+	return monitor.Event{
+		Type:            monitor.EventDegraded,
+		DegradedSurface: "rate-limit-floor",
+		DegradedResetAt: why.Until.UTC().Format(time.RFC3339),
+		Notice: fmt.Sprintf("⚠️ polling paused on %s: the account's %s budget has %d requests left, under the floor of %d, until %s. Nothing is read until then, so the people and tools sharing the account keep what is left. One catch-up read follows the reset",
+			label, budget, why.Remaining, monitor.RateFloor, why.Until.Local().Format("15:04 MST")),
+	}
 }
 
 // canUseREST reports whether this poller can read its target over REST when

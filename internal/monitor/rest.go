@@ -106,9 +106,8 @@ type restCommit struct {
 	} `json:"author"`
 }
 
-// maxCheckPages bounds the pages of check suites, and of check runs, one REST
-// read fetches. At 100 a page this covers more than the GraphQL query's 50
-// suites of 50 runs each.
+// maxCheckPages bounds the pages of check-run annotation counts one read
+// fetches. The REST fallback's own reads stop at one page each (restChecks).
 const maxCheckPages = 5
 
 // FetchPRViaREST reads a PR's state, mergeability, head commit and check
@@ -166,20 +165,133 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 		details.Authors.Nodes = []GitActor{actor}
 	}
 
-	suites, err := s.restCheckSuites(owner, repo, pull.Head.Sha)
+	suites, status, confirmed, err := s.restChecks(owner, repo, pull.Head.Sha, prev)
 	if err != nil {
 		return nil, err
 	}
 	details.CheckSuites = suites
+	details.Status = status
+	details.restConfirmed = confirmed
+
+	pr.Commits.Nodes = []Commit{{Commit: details}}
+	return pr, nil
+}
+
+// restChecks reads the head commit's check outcomes over REST at the least
+// cost that keeps the CI verdict honest. REST mode spends the account's REST
+// budget, which every other tool on the account shares, so a poll reads one
+// page of check runs and nothing more while those runs rule green out: a run
+// that failed or is still running settles that CI is not green.
+//
+// When every run passed, green is still not settled. A third-party suite with
+// no runs, or a commit status, can still hold CI pending or fail it (review of
+// #124). So the read confirms with one page of check suites and the combined
+// commit status, once per head commit: a later poll whose runs match those
+// of prev, the last payload for the same head, reuses its suites and
+// statuses. A suite or status that appears after that confirmation, with the
+// runs unchanged, waits for the next GraphQL read.
+//
+// The page cap is one page of 100 for each read. When a read stops before its
+// total_count, the result's TotalCount is set above the number of suites read,
+// so the snapshot reports TruncatedSuites.
+func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites SuiteNodes, status *CommitStatus, confirmed bool, err error) {
+	var out SuiteNodes
+	index := map[int64]int{}
+
+	var runs restCheckRuns
+	path := fmt.Sprintf("repos/%s/%s/commits/%s/check-runs?per_page=100", owner, repo, sha)
+	if err := s.API.REST("GET", path, nil, nil, &runs); err != nil {
+		return SuiteNodes{}, nil, false, fmt.Errorf("read check runs over REST: %w", err)
+	}
+	for _, r := range runs.CheckRuns {
+		i, ok := index[r.CheckSuite.ID]
+		if !ok {
+			i = len(out.Nodes)
+			index[r.CheckSuite.ID] = i
+			out.Nodes = append(out.Nodes, CheckSuite{
+				Status: "COMPLETED",
+				App:    AppInfo{Name: r.App.Name, Slug: r.App.Slug},
+			})
+		}
+		run := CheckRun{
+			Name:        r.Name,
+			Status:      strings.ToUpper(r.Status),
+			StartedAt:   r.StartedAt,
+			CompletedAt: r.CompletedAt,
+			DetailsURL:  r.DetailsURL,
+			Permalink:   r.HTMLURL,
+		}
+		if r.Conclusion != nil {
+			run.Conclusion = strings.ToUpper(*r.Conclusion)
+		}
+		if run.Status != "COMPLETED" {
+			// A suite built from its runs is open while any of them is.
+			out.Nodes[i].Status = run.Status
+		}
+		out.Nodes[i].CheckRuns.Nodes = append(out.Nodes[i].CheckRuns.Nodes, run)
+	}
+	for i := range out.Nodes {
+		out.Nodes[i].CheckRuns.TotalCount = len(out.Nodes[i].CheckRuns.Nodes)
+	}
+	runsTruncated := len(runs.CheckRuns) < runs.TotalCount
+	finish := func(suitesTotal int) SuiteNodes {
+		out.TotalCount = len(out.Nodes)
+		if suitesTotal > out.TotalCount {
+			out.TotalCount = suitesTotal
+		}
+		if runsTruncated && out.TotalCount <= len(out.Nodes) {
+			// The unread runs may belong to suites this read never saw.
+			out.TotalCount = len(out.Nodes) + 1
+		}
+		return out
+	}
+
+	if !runsAllowGreen(runs.CheckRuns) {
+		return finish(0), nil, false, nil
+	}
+	if known, knownStatus, ok := confirmedChecks(prev, sha, out); ok {
+		if runsTruncated && known.TotalCount <= len(known.Nodes) {
+			known.TotalCount = len(known.Nodes) + 1
+		}
+		return known, knownStatus, true, nil
+	}
+
+	var listing restCheckSuites
+	path = fmt.Sprintf("repos/%s/%s/commits/%s/check-suites?per_page=100", owner, repo, sha)
+	if err := s.API.REST("GET", path, nil, nil, &listing); err != nil {
+		return SuiteNodes{}, nil, false, fmt.Errorf("read check suites over REST: %w", err)
+	}
+	for _, cs := range listing.CheckSuites {
+		suite := CheckSuite{
+			Status: strings.ToUpper(cs.Status),
+			App:    AppInfo{Name: cs.App.Name, Slug: cs.App.Slug},
+		}
+		if cs.Conclusion != nil {
+			suite.Conclusion = strings.ToUpper(*cs.Conclusion)
+		}
+		if i, ok := index[cs.ID]; ok {
+			// The listing is the suite's own word on its status; keep the
+			// runs already attached.
+			suite.CheckRuns = out.Nodes[i].CheckRuns
+			out.Nodes[i] = suite
+			continue
+		}
+		index[cs.ID] = len(out.Nodes)
+		out.Nodes = append(out.Nodes, suite)
+	}
+	// Naming is best effort: the suite is reported either way, and this read is
+	// the rate-limit fallback, so a failure here must not sink the whole read.
+	_ = s.nameStartupFailures(owner, repo, sha, &out, index)
+	suites = finish(listing.TotalCount)
 
 	var combined restCombinedStatus
-	if err := s.API.REST("GET", fmt.Sprintf("repos/%s/%s/commits/%s/status", owner, repo, pull.Head.Sha), nil, nil, &combined); err != nil {
-		return nil, fmt.Errorf("read commit status over REST: %w", err)
+	if err := s.API.REST("GET", fmt.Sprintf("repos/%s/%s/commits/%s/status", owner, repo, sha), nil, nil, &combined); err != nil {
+		return SuiteNodes{}, nil, false, fmt.Errorf("read commit status over REST: %w", err)
 	}
 	if len(combined.Statuses) > 0 {
-		details.Status = &CommitStatus{}
+		status = &CommitStatus{}
 		for _, st := range combined.Statuses {
-			details.Status.Contexts = append(details.Status.Contexts, StatusContext{
+			status.Contexts = append(status.Contexts, StatusContext{
 				State:       strings.ToUpper(st.State),
 				Context:     st.Context,
 				Description: st.Description,
@@ -187,117 +299,70 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 			})
 		}
 	}
-
-	pr.Commits.Nodes = []Commit{{Commit: details}}
-	return pr, nil
+	return suites, status, true, nil
 }
 
-// restCheckSuites reads the head commit's check suites and check runs, and
-// attaches each run to its suite. Enum values are upper-cased to match
-// GraphQL.
-//
-// The suites come from the check-suites endpoint, because the check-runs
-// endpoint cannot list a suite that has no runs. GraphQL returns such a suite,
-// and the classifiers count a runless third-party suite as a check: a queued
-// one is pending and a failed one is failing. Without it a REST read reported
-// CI green while those suites were still queued (review of #124).
-//
-// When the page cap stops either read before its total_count, the result's
-// TotalCount is set above the number of suites read, so the snapshot reports
-// TruncatedSuites and ciAllGreen refuses to call the payload green.
-func (s *Service) restCheckSuites(owner, repo, sha string) (SuiteNodes, error) {
-	var out SuiteNodes
-	index := map[int64]int{}
-	addSuite := func(id int64, suite CheckSuite) int {
-		if i, ok := index[id]; ok {
-			return i
+// runsAllowGreen reports whether every check run finished with a conclusion
+// that lets CI be green. No runs at all leaves green possible too: run-less
+// suites and commit statuses then decide it.
+func runsAllowGreen(runs []restCheckRun) bool {
+	for _, r := range runs {
+		if r.Status != "completed" || r.Conclusion == nil {
+			return false
 		}
-		index[id] = len(out.Nodes)
-		out.Nodes = append(out.Nodes, suite)
-		return len(out.Nodes) - 1
+		switch *r.Conclusion {
+		case "success", "neutral", "skipped":
+		default:
+			return false
+		}
 	}
+	return true
+}
 
-	suitesTotal, suitesRead := 0, 0
-	for page := 1; page <= maxCheckPages; page++ {
-		var resp restCheckSuites
-		path := fmt.Sprintf("repos/%s/%s/commits/%s/check-suites?per_page=100&page=%d", owner, repo, sha, page)
-		if err := s.API.REST("GET", path, nil, nil, &resp); err != nil {
-			return SuiteNodes{}, fmt.Errorf("read check suites over REST: %w", err)
-		}
-		suitesTotal = resp.TotalCount
-		for _, cs := range resp.CheckSuites {
-			suite := CheckSuite{
-				Status: strings.ToUpper(cs.Status),
-				App:    AppInfo{Name: cs.App.Name, Slug: cs.App.Slug},
-			}
-			if cs.Conclusion != nil {
-				suite.Conclusion = strings.ToUpper(*cs.Conclusion)
-			}
-			addSuite(cs.ID, suite)
-		}
-		suitesRead += len(resp.CheckSuites)
-		if len(resp.CheckSuites) == 0 || suitesRead >= resp.TotalCount {
-			break
-		}
+// confirmedChecks returns prev's check suites and commit status when prev is
+// a REST payload for the same head commit that confirmed green, and whose
+// check runs match fresh's: the same names, statuses and conclusions. Such a
+// payload already read the suites and statuses this head's green depends on.
+func confirmedChecks(prev *PullRequest, sha string, fresh SuiteNodes) (SuiteNodes, *CommitStatus, bool) {
+	known, ok := headCommit(prev)
+	if !ok || known.Oid != sha || !known.restConfirmed {
+		return SuiteNodes{}, nil, false
 	}
+	if !sameRuns(known.CheckSuites, fresh) {
+		return SuiteNodes{}, nil, false
+	}
+	return known.CheckSuites, known.Status, true
+}
 
-	runsTotal, runsRead := 0, 0
-	for page := 1; page <= maxCheckPages; page++ {
-		var resp restCheckRuns
-		path := fmt.Sprintf("repos/%s/%s/commits/%s/check-runs?per_page=100&page=%d", owner, repo, sha, page)
-		if err := s.API.REST("GET", path, nil, nil, &resp); err != nil {
-			return SuiteNodes{}, fmt.Errorf("read check runs over REST: %w", err)
+// sameRuns compares the check runs of two suite lists as multisets of name,
+// status and conclusion.
+func sameRuns(a, b SuiteNodes) bool {
+	count := map[[3]string]int{}
+	n := 0
+	for _, s := range a.Nodes {
+		for _, r := range s.CheckRuns.Nodes {
+			count[[3]string{r.Name, r.Status, r.Conclusion}]++
+			n++
 		}
-		runsTotal = resp.TotalCount
-		for _, r := range resp.CheckRuns {
-			// A run whose suite was past the suites page cap still counts:
-			// its suite is built from the run's app, and marked unfinished
-			// when the run is.
-			i := addSuite(r.CheckSuite.ID, CheckSuite{
-				Status: "COMPLETED",
-				App:    AppInfo{Name: r.App.Name, Slug: r.App.Slug},
-			})
-			run := CheckRun{
-				Name:        r.Name,
-				Status:      strings.ToUpper(r.Status),
-				StartedAt:   r.StartedAt,
-				CompletedAt: r.CompletedAt,
-				DetailsURL:  r.DetailsURL,
-				Permalink:   r.HTMLURL,
+	}
+	for _, s := range b.Nodes {
+		for _, r := range s.CheckRuns.Nodes {
+			k := [3]string{r.Name, r.Status, r.Conclusion}
+			if count[k] == 0 {
+				return false
 			}
-			if r.Conclusion != nil {
-				run.Conclusion = strings.ToUpper(*r.Conclusion)
-			}
-			out.Nodes[i].CheckRuns.Nodes = append(out.Nodes[i].CheckRuns.Nodes, run)
-		}
-		runsRead += len(resp.CheckRuns)
-		if len(resp.CheckRuns) == 0 || runsRead >= resp.TotalCount {
-			break
+			count[k]--
+			n--
 		}
 	}
-
-	for i := range out.Nodes {
-		out.Nodes[i].CheckRuns.TotalCount = len(out.Nodes[i].CheckRuns.Nodes)
-	}
-	// Naming is best effort: the suite is reported either way, and this read is
-	// the rate-limit fallback, so a failure here must not sink the whole read.
-	_ = s.nameStartupFailures(owner, repo, sha, &out, index)
-	out.TotalCount = len(out.Nodes)
-	if suitesTotal > out.TotalCount {
-		out.TotalCount = suitesTotal
-	}
-	if runsRead < runsTotal && out.TotalCount <= len(out.Nodes) {
-		// The unread runs may belong to suites this read never saw.
-		out.TotalCount = len(out.Nodes) + 1
-	}
-	return out, nil
+	return n == 0
 }
 
 // nameStartupFailures attaches the workflow run to each suite that never
 // started. A suite does not name its workflow, and without runs it has nothing
 // else to name it by, so the commit's workflow runs are read, once, and only
 // when such a suite exists. A suite the listing does not cover is still
-// reported, unnamed. The read stops at maxCheckPages like the others.
+// reported, unnamed. The read stops at one page, like the others.
 func (s *Service) nameStartupFailures(owner, repo, sha string, out *SuiteNodes, index map[int64]int) error {
 	wanted := map[int64]int{}
 	for id, i := range index {
@@ -308,24 +373,16 @@ func (s *Service) nameStartupFailures(owner, repo, sha string, out *SuiteNodes, 
 	if len(wanted) == 0 {
 		return nil
 	}
-	read := 0
-	for page := 1; page <= maxCheckPages && len(wanted) > 0; page++ {
-		var resp restWorkflowRuns
-		path := fmt.Sprintf("repos/%s/%s/actions/runs?head_sha=%s&per_page=100&page=%d", owner, repo, sha, page)
-		if err := s.API.REST("GET", path, nil, nil, &resp); err != nil {
-			return fmt.Errorf("read workflow runs over REST: %w", err)
-		}
-		for _, r := range resp.WorkflowRuns {
-			if i, ok := wanted[r.CheckSuiteID]; ok {
-				ref := &WorkflowRunRef{URL: r.HTMLURL}
-				ref.Workflow.Name = r.Name
-				out.Nodes[i].WorkflowRun = ref
-				delete(wanted, r.CheckSuiteID)
-			}
-		}
-		read += len(resp.WorkflowRuns)
-		if len(resp.WorkflowRuns) == 0 || read >= resp.TotalCount {
-			break
+	var resp restWorkflowRuns
+	path := fmt.Sprintf("repos/%s/%s/actions/runs?head_sha=%s&per_page=100", owner, repo, sha)
+	if err := s.API.REST("GET", path, nil, nil, &resp); err != nil {
+		return fmt.Errorf("read workflow runs over REST: %w", err)
+	}
+	for _, r := range resp.WorkflowRuns {
+		if i, ok := wanted[r.CheckSuiteID]; ok {
+			ref := &WorkflowRunRef{URL: r.HTMLURL}
+			ref.Workflow.Name = r.Name
+			out.Nodes[i].WorkflowRun = ref
 		}
 	}
 	return nil
