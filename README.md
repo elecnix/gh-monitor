@@ -333,7 +333,7 @@ When GitHub rate-limits a PR watch's GraphQL query, the watch reads the PR over 
 
 REST mode spends the account's REST budget, which the people and tools on the account need too, so a poll costs two calls: the pull request and one page of check runs. A failing or running check run already rules out green, so the poll stops there.
 
-Once every run has passed, the read confirms green once per head commit with one page of check suites and the combined commit status, because a queued or failed third-party suite without check runs, or a failing commit status, still holds CI back, and the check-runs endpoint lists neither. A later poll of the same head whose runs are unchanged reuses that confirmation. A new head costs one more call, for its commit message.
+Once every run has passed, the read confirms green once per head commit with one page of check suites and the combined commit status, because a queued or failed third-party suite without check runs, or a failing commit status, still holds CI back, and the check-runs endpoint lists neither. A later poll of the same head whose runs are unchanged reuses that confirmation, once it found every suite completed and every status final. A new head costs one more call, for its commit message.
 
 The daemon stops polling before it spends the account's last requests. When the REST budget or the GraphQL budget has fewer than 500 requests left, every watch leaves that budget alone. Under the REST floor every watch pauses. Under the GraphQL floor a PR watch reads over REST, as in REST mode, while REST stays above its floor, and a watch on any other target that needs GraphQL pauses.
 

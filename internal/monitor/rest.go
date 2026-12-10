@@ -188,8 +188,9 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 // #124). So the read confirms with one page of check suites and the combined
 // commit status, once per head commit: a later poll whose runs match those
 // of prev, the last payload for the same head, reuses its suites and
-// statuses. A suite or status that appears after that confirmation, with the
-// runs unchanged, waits for the next GraphQL read.
+// statuses, provided that read found every suite completed and every status
+// final (settled). A suite or status that appears after that confirmation,
+// with the runs unchanged, waits for the next GraphQL read.
 //
 // The page cap is one page of 100 for each read. When a read stops before its
 // total_count, the result's TotalCount is set above the number of suites read,
@@ -299,7 +300,28 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 			})
 		}
 	}
-	return suites, status, true, nil
+	return suites, status, settled(suites, status), nil
+}
+
+// settled reports whether a confirmation read found nothing still moving:
+// every check suite completed and every commit status final. Only such a
+// read may be reused for the same runs. A queued suite without runs, or a
+// pending status, can still conclude without changing any check run, and a
+// reused read would keep reporting the state it first saw.
+func settled(suites SuiteNodes, status *CommitStatus) bool {
+	for _, s := range suites.Nodes {
+		if s.Status != "COMPLETED" {
+			return false
+		}
+	}
+	if status != nil {
+		for _, c := range status.Contexts {
+			if c.State == "PENDING" || c.State == "EXPECTED" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // runsAllowGreen reports whether every check run finished with a conclusion

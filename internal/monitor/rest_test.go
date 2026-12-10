@@ -403,3 +403,45 @@ func TestFetchPRViaREST_ChangedRunsConfirmAgain(t *testing.T) {
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"])
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
 }
+
+// TestFetchPRViaREST_UnsettledConfirmationIsReadAgain: green runs beside a
+// third-party suite that is still queued, or a commit status still pending,
+// settle nothing. The next poll reads the suites and statuses again, so a
+// suite that later fails without runs is reported.
+func TestFetchPRViaREST_UnsettledConfirmationIsReadAgain(t *testing.T) {
+	served := map[string]int{}
+	suiteState := map[string]any{"status": "queued", "conclusion": nil}
+	statusState := "pending"
+	api := greenRunsAPI(t, served)
+	green := api.restFunc
+	api.restFunc = func(method, path string, h map[string]string, b interface{}, result interface{}) error {
+		base, _, _ := strings.Cut(path, "?")
+		switch base {
+		case "repos/o/r/commits/ccccccc/check-suites":
+			served[base]++
+			return assign(result, map[string]any{"total_count": 2, "check_suites": []map[string]any{
+				suite(3, "GitHub Actions", "github-actions", "completed", "success"),
+				suite(9, "Third Party", "third-party", suiteState["status"].(string), suiteState["conclusion"]),
+			}})
+		case "repos/o/r/commits/ccccccc/status":
+			served[base]++
+			return assign(result, map[string]any{"state": statusState, "statuses": []map[string]any{
+				{"state": statusState, "context": "ext-ci", "description": "", "target_url": "https://ci.example.test"}}})
+		}
+		return green(method, path, h, b, result)
+	}
+	svc := &Service{API: api}
+
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	assert.False(t, first.Commits.Nodes[0].Commit.restConfirmed, "a queued suite or pending status settles nothing")
+
+	suiteState["status"], suiteState["conclusion"] = "completed", "failure"
+	statusState = "success"
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the unsettled read is read again")
+	assert.Equal(t, []string{"Third Party"}, Snapshot(second, SnapshotOptions{}).FailingChecks)
+	assert.True(t, second.Commits.Nodes[0].Commit.restConfirmed, "every suite completed and every status final")
+}
