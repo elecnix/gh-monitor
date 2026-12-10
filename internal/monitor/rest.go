@@ -166,15 +166,13 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 		details.Authors.Nodes = []GitActor{actor}
 	}
 
-	suites, status, confirmed, err := s.restChecks(owner, repo, pull.Head.Sha, prev)
+	suites, status, confirmedAt, err := s.restChecks(owner, repo, pull.Head.Sha, prev)
 	if err != nil {
 		return nil, err
 	}
 	details.CheckSuites = suites
 	details.Status = status
-	if confirmed {
-		details.restConfirmedAt = time.Now()
-	}
+	details.restConfirmedAt = confirmedAt
 
 	pr.Commits.Nodes = []Commit{{Commit: details}}
 	return pr, nil
@@ -198,14 +196,17 @@ func (s *Service) FetchPRViaREST(owner, repo string, number int, prev *PullReque
 // The page cap is one page of 100 for each read. When a read stops before its
 // total_count, the result's TotalCount is set above the number of suites read,
 // so the snapshot reports TruncatedSuites.
-func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites SuiteNodes, status *CommitStatus, confirmed bool, err error) {
+// The third result is when the green confirmation it returns was made: the
+// previous read's time on a reuse, now on a fresh confirmation, and zero
+// when the read confirmed nothing.
+func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites SuiteNodes, status *CommitStatus, confirmedAt time.Time, err error) {
 	var out SuiteNodes
 	index := map[int64]int{}
 
 	var runs restCheckRuns
 	path := fmt.Sprintf("repos/%s/%s/commits/%s/check-runs?per_page=100", owner, repo, sha)
 	if err := s.API.REST("GET", path, nil, nil, &runs); err != nil {
-		return SuiteNodes{}, nil, false, fmt.Errorf("read check runs over REST: %w", err)
+		return SuiteNodes{}, nil, time.Time{}, fmt.Errorf("read check runs over REST: %w", err)
 	}
 	for _, r := range runs.CheckRuns {
 		i, ok := index[r.CheckSuite.ID]
@@ -251,19 +252,19 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 	}
 
 	if !runsAllowGreen(runs.CheckRuns) {
-		return finish(0), nil, false, nil
+		return finish(0), nil, time.Time{}, nil
 	}
-	if known, knownStatus, ok := confirmedChecks(prev, sha, out, time.Now()); ok {
+	if known, knownStatus, confirmedAt, ok := confirmedChecks(prev, sha, out, time.Now()); ok {
 		if runsTruncated && known.TotalCount <= len(known.Nodes) {
 			known.TotalCount = len(known.Nodes) + 1
 		}
-		return known, knownStatus, true, nil
+		return known, knownStatus, confirmedAt, nil
 	}
 
 	var listing restCheckSuites
 	path = fmt.Sprintf("repos/%s/%s/commits/%s/check-suites?per_page=100", owner, repo, sha)
 	if err := s.API.REST("GET", path, nil, nil, &listing); err != nil {
-		return SuiteNodes{}, nil, false, fmt.Errorf("read check suites over REST: %w", err)
+		return SuiteNodes{}, nil, time.Time{}, fmt.Errorf("read check suites over REST: %w", err)
 	}
 	for _, cs := range listing.CheckSuites {
 		suite := CheckSuite{
@@ -290,7 +291,7 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 
 	var combined restCombinedStatus
 	if err := s.API.REST("GET", fmt.Sprintf("repos/%s/%s/commits/%s/status", owner, repo, sha), nil, nil, &combined); err != nil {
-		return SuiteNodes{}, nil, false, fmt.Errorf("read commit status over REST: %w", err)
+		return SuiteNodes{}, nil, time.Time{}, fmt.Errorf("read commit status over REST: %w", err)
 	}
 	if len(combined.Statuses) > 0 {
 		status = &CommitStatus{}
@@ -303,7 +304,10 @@ func (s *Service) restChecks(owner, repo, sha string, prev *PullRequest) (suites
 			})
 		}
 	}
-	return suites, status, confirmsGreen(suites, status), nil
+	if confirmsGreen(suites, status) {
+		return suites, status, time.Now(), nil
+	}
+	return suites, status, time.Time{}, nil
 }
 
 // confirmsGreen reports whether a confirmation read may be reused for the
@@ -366,15 +370,15 @@ func freshConfirmation(at, now time.Time) bool {
 // restConfirmTTL, and whose check runs match fresh's: the same names,
 // statuses and conclusions. Such a payload already read the suites and
 // statuses this head's green depends on.
-func confirmedChecks(prev *PullRequest, sha string, fresh SuiteNodes, now time.Time) (SuiteNodes, *CommitStatus, bool) {
+func confirmedChecks(prev *PullRequest, sha string, fresh SuiteNodes, now time.Time) (SuiteNodes, *CommitStatus, time.Time, bool) {
 	known, ok := headCommit(prev)
 	if !ok || known.Oid != sha || !freshConfirmation(known.restConfirmedAt, now) {
-		return SuiteNodes{}, nil, false
+		return SuiteNodes{}, nil, time.Time{}, false
 	}
 	if !sameRuns(known.CheckSuites, fresh) {
-		return SuiteNodes{}, nil, false
+		return SuiteNodes{}, nil, time.Time{}, false
 	}
-	return known.CheckSuites, known.Status, true
+	return known.CheckSuites, known.Status, known.restConfirmedAt, true
 }
 
 // sameRuns compares the check runs of two suite lists as multisets of name,

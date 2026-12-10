@@ -505,3 +505,22 @@ func TestFetchPRViaREST_StaleConfirmationIsReadAgain(t *testing.T) {
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "a stale confirmation is read again")
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
 }
+
+// TestFetchPRViaREST_ReuseDoesNotRenewTheConfirmation: a poll that reuses the
+// confirmation carries its original time, so repeated polls inside the
+// window cannot hold it open past restConfirmTTL.
+func TestFetchPRViaREST_ReuseDoesNotRenewTheConfirmation(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	stamp := first.Commits.Nodes[0].Commit.restConfirmedAt
+	require.False(t, stamp.IsZero())
+
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, stamp, second.Commits.Nodes[0].Commit.restConfirmedAt,
+		"a reuse keeps the time of the read that confirmed")
+	assert.Equal(t, 2, totalReads(served), "the second poll reuses: %v", served)
+}
