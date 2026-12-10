@@ -324,3 +324,25 @@ func TestBudgetGuard_NilGuardNeverPauses(t *testing.T) {
 	var g *BudgetGuard
 	assert.Equal(t, FloorState{}, g.FloorPause("github.com", time.Now()))
 }
+
+// TestBudgetGuard_FloorReadsRateLimitOnceAfterAFailedRead: a failed
+// GET /rate_limit must not re-arm the gate. The attempt closes the minute
+// for every budget, so two FloorPause calls issue one request, not two per
+// call, and answer no floor rather than a guess.
+func TestBudgetGuard_FloorReadsRateLimitOnceAfterAFailedRead(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	api := &fakeAPI{restFunc: func(string, string, map[string]string, interface{}, interface{}) error {
+		calls++
+		return errors.New("rate_limit unavailable")
+	}}
+	g := NewBudgetGuard(&Service{API: api}, time.Minute)
+	g.UseObserved(ghcli.NewRateLimitStore(), "github.com")
+
+	assert.False(t, g.FloorPause("github.com", now).Core.Low)
+	assert.False(t, g.FloorPause("github.com", now.Add(10*time.Second)).Core.Low)
+	assert.Equal(t, 1, calls, "one failed attempt closes the minute for both budgets")
+
+	g.FloorPause("github.com", now.Add(61*time.Second))
+	assert.Equal(t, 2, calls, "the next minute tries again")
+}

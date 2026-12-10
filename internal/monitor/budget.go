@@ -380,9 +380,11 @@ func (g *BudgetGuard) refreshRateLimitLocked(now time.Time) {
 	if !g.lastCheck.IsZero() && now.Sub(g.lastCheck) < g.checkEvery {
 		return
 	}
+	// The attempt closes the minute even when it fails: a retry would not
+	// answer either, and FloorPause asks once per budget.
+	g.lastCheck = now
 	rl, err := g.svc.fetchRateLimit()
 	if err == nil && rl != nil {
 		g.cached = rl
-		g.lastCheck = now
 	}
 }
