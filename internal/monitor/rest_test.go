@@ -389,18 +389,23 @@ func TestFetchPRViaREST_GreenRunsAreConfirmedOncePerHead(t *testing.T) {
 		"the reused statuses still fail CI")
 }
 
-// TestFetchPRViaREST_ChangedRunsConfirmAgain: a previous payload whose runs
-// differ from the current ones (here, still running) is no confirmation.
+// TestFetchPRViaREST_ChangedRunsConfirmAgain: a previous payload for the same
+// head that settled green, but over a different set of check runs, is no
+// confirmation for the current runs. prev is confirmed and every suite in it
+// completed, so the changed runs are the only reason to read again.
 func TestFetchPRViaREST_ChangedRunsConfirmAgain(t *testing.T) {
 	served := map[string]int{}
 	prev := knownHead()
 	prev.Commits.Nodes[0].Commit.CheckSuites = SuiteNodes{TotalCount: 1, Nodes: []CheckSuite{{
-		Status:    "IN_PROGRESS",
-		CheckRuns: RunNodes{TotalCount: 1, Nodes: []CheckRun{{Name: "test", Status: "IN_PROGRESS"}}},
+		Status: "COMPLETED", Conclusion: "SUCCESS",
+		CheckRuns: RunNodes{TotalCount: 1, Nodes: []CheckRun{
+			{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"},
+		}},
 	}}}
+	prev.Commits.Nodes[0].Commit.restConfirmed = true
 	_, err := (&Service{API: greenRunsAPI(t, served)}).FetchPRViaREST("o", "r", 7, prev)
 	require.NoError(t, err)
-	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"])
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the runs now include lint, so green is confirmed again")
 	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
 }
 
