@@ -567,7 +567,7 @@ func assertNoDegraded(t *testing.T, ch <-chan backend.Update, timeout time.Durat
 // TierNoReviews: annotations and reviews are shed.
 func TestPoller_TierNoticeOnLowBudget(t *testing.T) {
 	var gotTier monitor.QueryTier
-	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 100, limit: 5000}}
+	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 2000, limit: 100000}}
 	budget := monitor.NewBudgetGuard(svc, 60*time.Second)
 
 	h := New(func(ctx context.Context, _ resolver.Identity, tier monitor.QueryTier) (any, error) {
@@ -710,7 +710,7 @@ func TestPoller_TierNoticeStatesChecksStayWatched(t *testing.T) {
 	// reading can change between polls. The service stub stays full: the
 	// store is what the guard consults first.
 	store := ghcli.NewRateLimitStore()
-	store.Observe("github.com", ghcli.GraphQLHeaders(5000, 5000, now.Add(25*time.Minute)), now)
+	store.Observe("github.com", ghcli.GraphQLHeaders(100000, 100000, now.Add(25*time.Minute)), now)
 
 	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 5000, limit: 5000}}
 	budget := monitor.NewBudgetGuard(svc, 60*time.Second)
@@ -742,7 +742,7 @@ func TestPoller_TierNoticeStatesChecksStayWatched(t *testing.T) {
 
 	// Now the budget drops: 2% remaining maps to TierNoReviews, so
 	// annotations, reviews and review threads are shed.
-	store.Observe("github.com", ghcli.GraphQLHeaders(100, 5000, time.Now().Add(25*time.Minute)), time.Now())
+	store.Observe("github.com", ghcli.GraphQLHeaders(2000, 100000, time.Now().Add(25*time.Minute)), time.Now())
 	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
 
 	deadline := time.After(asyncDeadline)
@@ -1182,7 +1182,7 @@ func TestFailedRunLogDetail_TruncationNamesTheFetchCommand(t *testing.T) {
 func TestSubscribe_FirstPollTierNoticeReachesItsFirstSubscriber(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 
-	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 100, limit: 5000}}
+	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 2000, limit: 100000}}
 	budget := monitor.NewBudgetGuard(svc, 60*time.Second)
 
 	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {

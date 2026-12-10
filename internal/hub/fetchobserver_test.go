@@ -100,7 +100,7 @@ func TestHub_FetchObserverReportsTargetTierAndChange(t *testing.T) {
 func TestHub_FetchObserverReportsTheShedTier(t *testing.T) {
 	rec, feed := newFetchRecorder()
 	// 2% remaining maps to TierNoReviews: annotations and reviews are shed.
-	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 100, limit: 5000}}
+	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 2000, limit: 100000}}
 	budget := monitor.NewBudgetGuard(svc, 60*time.Second)
 
 	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {

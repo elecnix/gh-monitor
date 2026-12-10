@@ -315,6 +315,14 @@ type CommitDetails struct {
 	Authors         GitActorNodes `json:"authors"`
 	CheckSuites     SuiteNodes    `json:"checkSuites"`
 	Status          *CommitStatus `json:"status"`
+
+	// restConfirmedAt is when a REST read found this commit green from its
+	// check suites and commit statuses, or reused such a read. A later REST
+	// read of the same head with the same check runs reuses them for
+	// restConfirmTTL (restChecks). The zero value means no confirmation, and
+	// no GraphQL payload sets it, so the first REST read after GraphQL
+	// confirms for itself.
+	restConfirmedAt time.Time
 }
 
 type GitActorNodes struct {

@@ -86,7 +86,7 @@ func TestBudgetGuard_TransitionTracking(t *testing.T) {
 		rl.Resources.GraphQL.Limit = 5000
 		return assign(result, rl)
 	}
-	st = g.Stretch(now.Add(31 * time.Second))
+	st = g.Stretch(now.Add(61 * time.Second))
 	assert.False(t, st.Low)
 	assert.True(t, st.Changed, "recovery must report the transition")
 	assert.Zero(t, st.Extra)
@@ -221,4 +221,128 @@ func TestBudgetGuard_UseObservedWhileStretching(t *testing.T) {
 		g.Stretch(time.Now())
 	}
 	<-done
+}
+
+// rateLimitCounter serves GET /rate_limit with the given core and GraphQL
+// remaining counts, both resetting at reset, and counts the calls.
+func rateLimitCounter(core, graphql int, reset time.Time, calls *int) *fakeAPI {
+	return &fakeAPI{restFunc: func(method, path string, _ map[string]string, _ interface{}, result interface{}) error {
+		if path != "rate_limit" {
+			return errors.New("unexpected REST path: " + path)
+		}
+		*calls++
+		rl := rateLimitResponse{}
+		rl.Resources.Core = RateLimitResource{Limit: 5000, Remaining: core, Reset: reset.Unix()}
+		rl.Resources.GraphQL = RateLimitResource{Limit: 5000, Remaining: graphql, Reset: reset.Unix()}
+		return assign(result, rl)
+	}}
+}
+
+func coreHeaders(remaining int, reset time.Time) map[string][]string {
+	h := ghcli.GraphQLHeaders(remaining, 5000, reset)
+	h.Set("X-RateLimit-Resource", "core")
+	return h
+}
+
+// TestBudgetGuard_FloorPausesBelowFiveHundredOnEitherBudget: a fresh header
+// reading under the floor, on the REST (core) budget or on GraphQL, marks that
+// budget low until its reset. At the floor itself, the budget is not low.
+func TestBudgetGuard_FloorPausesBelowFiveHundredOnEitherBudget(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(20 * time.Minute).Truncate(time.Second)
+	for _, tc := range []struct {
+		name                string
+		core, graphql       int
+		coreLow, graphqlLow bool
+	}{
+		{"both ample", 4000, 4000, false, false},
+		{"core under the floor", 499, 4000, true, false},
+		{"graphql under the floor", 4000, 120, false, true},
+		{"both under the floor", 3, 0, true, true},
+		{"exactly the floor", 500, 500, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := ghcli.NewRateLimitStore()
+			store.Observe("github.com", coreHeaders(tc.core, reset), now)
+			store.Observe("github.com", ghcli.GraphQLHeaders(tc.graphql, 5000, reset), now)
+			calls := 0
+			g := NewBudgetGuard(&Service{API: rateLimitCounter(5000, 5000, reset, &calls)}, time.Minute)
+			g.UseObserved(store, "github.com")
+
+			st := g.FloorPause("github.com", now)
+			assert.Equal(t, tc.coreLow, st.Core.Low)
+			assert.Equal(t, tc.graphqlLow, st.GraphQL.Low)
+			for _, r := range []FloorReading{st.Core, st.GraphQL} {
+				if r.Low {
+					assert.True(t, r.Until.Equal(reset), "low until the reset, got %v", r.Until)
+				}
+			}
+			assert.Zero(t, calls, "fresh headers answer without GET /rate_limit")
+		})
+	}
+}
+
+// TestBudgetGuard_FloorReadsRateLimitAtMostOncePerMinute: without a fresh
+// header reading, the floor asks GET /rate_limit, and every caller within the
+// same minute shares that one answer.
+func TestBudgetGuard_FloorReadsRateLimitAtMostOncePerMinute(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	g := NewBudgetGuard(&Service{API: rateLimitCounter(300, 4000, now.Add(30*time.Minute), &calls)}, time.Minute)
+	g.UseObserved(ghcli.NewRateLimitStore(), "github.com")
+
+	for i := 0; i < 40; i++ {
+		st := g.FloorPause("github.com", now.Add(time.Duration(i)*time.Second))
+		require.True(t, st.Core.Low)
+		assert.False(t, st.GraphQL.Low)
+	}
+	assert.Equal(t, 1, calls, "40 pollers within one minute share one GET /rate_limit")
+
+	g.FloorPause("github.com", now.Add(61*time.Second))
+	assert.Equal(t, 2, calls, "the answer is read again after a minute")
+}
+
+// TestBudgetGuard_FloorLiftsAtTheReset: once the reset time passes, the
+// spent reading no longer describes the window and polling resumes. The
+// reset comes 30 s after the reading, so the reading is still fresh when it
+// passes: the reset alone lifts the floor.
+func TestBudgetGuard_FloorLiftsAtTheReset(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(30 * time.Second)
+	store := ghcli.NewRateLimitStore()
+	store.Observe("github.com", coreHeaders(0, reset), now)
+	calls := 0
+	g := NewBudgetGuard(&Service{API: rateLimitCounter(5000, 5000, now.Add(time.Hour), &calls)}, time.Minute)
+	g.UseObserved(store, "github.com")
+
+	require.True(t, g.FloorPause("github.com", now).Core.Low)
+	assert.False(t, g.FloorPause("github.com", reset.Add(time.Second)).Core.Low)
+}
+
+// TestBudgetGuard_NilGuardNeverPauses: a hub without a guard polls as before.
+func TestBudgetGuard_NilGuardNeverPauses(t *testing.T) {
+	var g *BudgetGuard
+	assert.Equal(t, FloorState{}, g.FloorPause("github.com", time.Now()))
+}
+
+// TestBudgetGuard_FloorReadsRateLimitOnceAfterAFailedRead: a failed
+// GET /rate_limit must not re-arm the gate. The attempt closes the minute
+// for every budget, so two FloorPause calls issue one request, not two per
+// call, and answer no floor rather than a guess.
+func TestBudgetGuard_FloorReadsRateLimitOnceAfterAFailedRead(t *testing.T) {
+	now := time.Now()
+	calls := 0
+	api := &fakeAPI{restFunc: func(string, string, map[string]string, interface{}, interface{}) error {
+		calls++
+		return errors.New("rate_limit unavailable")
+	}}
+	g := NewBudgetGuard(&Service{API: api}, time.Minute)
+	g.UseObserved(ghcli.NewRateLimitStore(), "github.com")
+
+	assert.False(t, g.FloorPause("github.com", now).Core.Low)
+	assert.False(t, g.FloorPause("github.com", now.Add(10*time.Second)).Core.Low)
+	assert.Equal(t, 1, calls, "one failed attempt closes the minute for both budgets")
+
+	g.FloorPause("github.com", now.Add(61*time.Second))
+	assert.Equal(t, 2, calls, "the next minute tries again")
 }

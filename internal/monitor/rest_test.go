@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/elecnix/gh-monitor/internal/ghcli"
 
@@ -105,9 +106,12 @@ func TestFetchPRViaREST_ReportsMergeHeadAndChecks(t *testing.T) {
 
 	st := Snapshot(pr, SnapshotOptions{Tier: TierStatus})
 	assert.True(t, st.Merged)
-	assert.ElementsMatch(t, []string{"build", "ext-ci"}, st.FailingChecks)
-	assert.Equal(t, []string{"Other CI"}, st.PendingChecks, "a pending suite is reported by its app name, as over GraphQL")
+	assert.Equal(t, []string{"build"}, st.FailingChecks,
+		"a failing run already rules out green, so the commit statuses are not read")
+	assert.NotEmpty(t, st.PendingChecks, "the in-progress run keeps CI pending")
 	assert.Contains(t, st.SuccessfulChecks, "lint")
+	assert.Zero(t, served["repos/o/r/commits/bbbbbbb/check-suites"])
+	assert.Zero(t, served["repos/o/r/commits/bbbbbbb/status"])
 	assert.Equal(t, "bbbbbbb", st.LastCommit.Oid)
 	assert.Equal(t, "Fix the parser", st.LastCommit.MessageHeadline)
 	assert.Equal(t, "nick", st.LastCommit.Author)
@@ -244,7 +248,7 @@ func TestFetchPRViaREST_TruncatedRunsMarkTheSnapshot(t *testing.T) {
 	pr, err := (&Service{API: api}).FetchPRViaREST("o", "r", 7, knownHead())
 	require.NoError(t, err)
 	st := Snapshot(pr, SnapshotOptions{})
-	assert.True(t, st.TruncatedSuites, "500 of 600 runs read is an incomplete payload")
+	assert.True(t, st.TruncatedSuites, "100 of 600 runs read is an incomplete payload")
 	assert.True(t, ciAllGreen(st), "green as far as the read went, and reported unverified, not withheld")
 }
 
@@ -308,4 +312,215 @@ func TestFetchPRViaREST_StartupFailureSurvivesAFailedNaming(t *testing.T) {
 	failing := Snapshot(pr, SnapshotOptions{}).FailingChecks
 	require.Len(t, failing, 1)
 	assert.Contains(t, failing[0], "never started")
+}
+
+func totalReads(served map[string]int) int {
+	n := 0
+	for _, c := range served {
+		n += c
+	}
+	return n
+}
+
+// TestFetchPRViaREST_UnfinishedChecksCostTwoReads: while a check run fails or
+// is still running, CI cannot be green, so a poll reads the pull request and
+// one page of check runs, and nothing else. REST mode runs on the account's
+// shared REST budget, which other tools need for merges and pull requests.
+func TestFetchPRViaREST_UnfinishedChecksCostTwoReads(t *testing.T) {
+	served := map[string]int{}
+	api := restPRAPI(t, map[string]any{
+		"state": "open", "merged": false, "mergeable": true, "mergeable_state": "clean",
+		"head": map[string]any{"sha": "bbbbbbb"},
+	}, served)
+	prev := &PullRequest{State: "OPEN", Commits: CommitNodes{Nodes: []Commit{{Commit: CommitDetails{Oid: "bbbbbbb"}}}}}
+
+	pr, err := (&Service{API: api}).FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 2, totalReads(served), "reads: %v", served)
+	assert.Equal(t, 1, served["repos/o/r/pulls/7"])
+	assert.Equal(t, 1, served["repos/o/r/commits/bbbbbbb/check-runs"])
+	assert.Contains(t, Snapshot(pr, SnapshotOptions{}).FailingChecks, "build")
+}
+
+// greenRunsAPI serves an open PR at head ccccccc whose check runs all passed,
+// with a failing commit status that only the status endpoint reveals.
+func greenRunsAPI(t *testing.T, served map[string]int) *fakeAPI {
+	t.Helper()
+	return &fakeAPI{restFunc: func(method, path string, _ map[string]string, _ interface{}, result interface{}) error {
+		base, _, _ := strings.Cut(path, "?")
+		served[base]++
+		switch base {
+		case "repos/o/r/pulls/7":
+			return assign(result, map[string]any{"state": "open", "merged": false, "mergeable": true,
+				"mergeable_state": "clean", "head": map[string]any{"sha": "ccccccc"}})
+		case "repos/o/r/commits/ccccccc":
+			return assign(result, map[string]any{"commit": map[string]any{"message": "h", "author": map[string]any{"name": "N"}}})
+		case "repos/o/r/commits/ccccccc/check-runs":
+			return assign(result, map[string]any{"total_count": 2, "check_runs": []map[string]any{
+				actionsRun("test", 3), actionsRun("lint", 3)}})
+		case "repos/o/r/commits/ccccccc/check-suites":
+			return assign(result, map[string]any{"total_count": 1, "check_suites": []map[string]any{
+				suite(3, "GitHub Actions", "github-actions", "completed", "success")}})
+		case "repos/o/r/commits/ccccccc/status":
+			return assign(result, map[string]any{"state": "success", "statuses": []map[string]any{
+				{"state": "success", "context": "ext-ci", "description": "", "target_url": "https://ci.example.test"}}})
+		}
+		return fmt.Errorf("unexpected REST path %s", path)
+	}}
+}
+
+// TestFetchPRViaREST_GreenRunsAreConfirmedOncePerHead: when every check run
+// passed, the read confirms green with the check suites and the commit
+// statuses. The next poll of the same head with the same runs reuses that
+// confirmation and costs two reads again.
+func TestFetchPRViaREST_GreenRunsAreConfirmedOncePerHead(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	assert.Equal(t, 4, totalReads(served), "pull, runs, suites and statuses: %v", served)
+	assert.Empty(t, Snapshot(first, SnapshotOptions{}).FailingChecks)
+
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, 2, totalReads(served), "an unchanged green head reuses its confirmation: %v", served)
+	assert.Empty(t, Snapshot(second, SnapshotOptions{}).FailingChecks, "the reused statuses still pass CI")
+}
+
+// TestFetchPRViaREST_ChangedRunsConfirmAgain: a previous payload for the same
+// head that settled green, but over a different set of check runs, is no
+// confirmation for the current runs. prev is confirmed and every suite in it
+// completed, so the changed runs are the only reason to read again.
+func TestFetchPRViaREST_ChangedRunsConfirmAgain(t *testing.T) {
+	served := map[string]int{}
+	prev := knownHead()
+	prev.Commits.Nodes[0].Commit.CheckSuites = SuiteNodes{TotalCount: 1, Nodes: []CheckSuite{{
+		Status: "COMPLETED", Conclusion: "SUCCESS",
+		CheckRuns: RunNodes{TotalCount: 1, Nodes: []CheckRun{
+			{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"},
+		}},
+	}}}
+	prev.Commits.Nodes[0].Commit.restConfirmedAt = time.Now()
+	_, err := (&Service{API: greenRunsAPI(t, served)}).FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the runs now include lint, so green is confirmed again")
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
+}
+
+// TestFetchPRViaREST_UnsettledConfirmationIsReadAgain: green runs beside a
+// third-party suite that is still queued, or a commit status still pending,
+// settle nothing. The next poll reads the suites and statuses again, so a
+// suite that later fails without runs is reported.
+func TestFetchPRViaREST_UnsettledConfirmationIsReadAgain(t *testing.T) {
+	served := map[string]int{}
+	suiteState := map[string]any{"status": "queued", "conclusion": nil}
+	statusState := "pending"
+	api := greenRunsAPI(t, served)
+	green := api.restFunc
+	api.restFunc = func(method, path string, h map[string]string, b interface{}, result interface{}) error {
+		base, _, _ := strings.Cut(path, "?")
+		switch base {
+		case "repos/o/r/commits/ccccccc/check-suites":
+			served[base]++
+			return assign(result, map[string]any{"total_count": 2, "check_suites": []map[string]any{
+				suite(3, "GitHub Actions", "github-actions", "completed", "success"),
+				suite(9, "Third Party", "third-party", suiteState["status"].(string), suiteState["conclusion"]),
+			}})
+		case "repos/o/r/commits/ccccccc/status":
+			served[base]++
+			return assign(result, map[string]any{"state": statusState, "statuses": []map[string]any{
+				{"state": statusState, "context": "ext-ci", "description": "", "target_url": "https://ci.example.test"}}})
+		}
+		return green(method, path, h, b, result)
+	}
+	svc := &Service{API: api}
+
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	assert.True(t, first.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a queued suite or pending status settles nothing")
+
+	suiteState["status"], suiteState["conclusion"] = "completed", "failure"
+	statusState = "success"
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "the unsettled read is read again")
+	assert.Equal(t, []string{"Third Party"}, Snapshot(second, SnapshotOptions{}).FailingChecks)
+	assert.True(t, second.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a failing suite is read again too")
+}
+
+// TestFetchPRViaREST_FailingStatusIsReadAgainUntilItPasses: a retried
+// external check posts a new commit status at the same head without creating
+// a check run, so the run set alone cannot say the head is unchanged. While
+// the confirmation found a failure it is read again every poll, and the pass
+// that follows is reported.
+func TestFetchPRViaREST_FailingStatusIsReadAgainUntilItPasses(t *testing.T) {
+	served := map[string]int{}
+	state := "failure"
+	api := greenRunsAPI(t, served)
+	green := api.restFunc
+	api.restFunc = func(method, path string, h map[string]string, b interface{}, result interface{}) error {
+		if base, _, _ := strings.Cut(path, "?"); base == "repos/o/r/commits/ccccccc/status" {
+			served[base]++
+			return assign(result, map[string]any{"state": state, "statuses": []map[string]any{
+				{"state": state, "context": "ext-ci", "description": "", "target_url": "https://ci.example.test"}}})
+		}
+		return green(method, path, h, b, result)
+	}
+	svc := &Service{API: api}
+
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ext-ci"}, Snapshot(first, SnapshotOptions{}).FailingChecks)
+	assert.True(t, first.Commits.Nodes[0].Commit.restConfirmedAt.IsZero(), "a failing confirmation is not reused")
+
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"], "the failing status is read again")
+
+	state = "success"
+	third, err := svc.FetchPRViaREST("o", "r", 7, second)
+	require.NoError(t, err)
+	assert.Empty(t, Snapshot(third, SnapshotOptions{}).FailingChecks, "the retried check passed")
+	assert.False(t, third.Commits.Nodes[0].Commit.restConfirmedAt.IsZero())
+}
+
+// TestFetchPRViaREST_StaleConfirmationIsReadAgain: a green confirmation
+// stands for restConfirmTTL. After it, the next read pays the suites and
+// statuses again, so a status re-posted at the same head is seen.
+func TestFetchPRViaREST_StaleConfirmationIsReadAgain(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+
+	prev := first
+	prev.Commits.Nodes[0].Commit.restConfirmedAt = time.Now().Add(-restConfirmTTL - time.Second)
+	clear(served)
+	_, err = svc.FetchPRViaREST("o", "r", 7, prev)
+	require.NoError(t, err)
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/check-suites"], "a stale confirmation is read again")
+	assert.Equal(t, 1, served["repos/o/r/commits/ccccccc/status"])
+}
+
+// TestFetchPRViaREST_ReuseDoesNotRenewTheConfirmation: a poll that reuses the
+// confirmation carries its original time, so repeated polls inside the
+// window cannot hold it open past restConfirmTTL.
+func TestFetchPRViaREST_ReuseDoesNotRenewTheConfirmation(t *testing.T) {
+	served := map[string]int{}
+	svc := &Service{API: greenRunsAPI(t, served)}
+	first, err := svc.FetchPRViaREST("o", "r", 7, knownHead())
+	require.NoError(t, err)
+	stamp := first.Commits.Nodes[0].Commit.restConfirmedAt
+	require.False(t, stamp.IsZero())
+
+	clear(served)
+	second, err := svc.FetchPRViaREST("o", "r", 7, first)
+	require.NoError(t, err)
+	assert.Equal(t, stamp, second.Commits.Nodes[0].Commit.restConfirmedAt,
+		"a reuse keeps the time of the read that confirmed")
+	assert.Equal(t, 2, totalReads(served), "the second poll reuses: %v", served)
 }
