@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"strings"
 	"sync"
@@ -111,6 +112,20 @@ func WithPauseWhenBrokerHealthy(pause bool) Option {
 	return func(h *Hub) { h.pauseWhenBrokerHealthy = pause }
 }
 
+// DefaultWakeDebounce is the window the daemon gives WithWakeDebounce.
+const DefaultWakeDebounce = 30 * time.Second
+
+// WithWakeDebounce lets each poller fetch on a wake at most once per window.
+// Wakes that arrive inside the window are merged into one trailing fetch at
+// its end, so no event goes unread. A broker check_run or check_suite event
+// names a repository and no PR, so it wakes every poller watching that
+// repository; one CI run posts dozens of them, and without a window each
+// one cost every poller a full read. Zero, the default, fetches on every
+// wake.
+func WithWakeDebounce(window time.Duration) Option {
+	return func(h *Hub) { h.wakeDebounce = window }
+}
+
 // Hub owns one poller goroutine per identity and fans each fetched snapshot
 // out to every subscribed consumer. It is safe for concurrent use.
 type Hub struct {
@@ -126,6 +141,7 @@ type Hub struct {
 	// issue #90); 0 means monitor.MaxIdleInterval.
 	idleCeiling            time.Duration
 	pauseWhenBrokerHealthy bool
+	wakeDebounce           time.Duration
 
 	// onFetch observes every fetch the hub performs (issue #122). It is nil
 	// when nobody is watching. The observer is called with the target, the
@@ -1525,10 +1541,32 @@ func (p *poller) run() {
 	delay := p.nextDelay()
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	// The wake debounce (WithWakeDebounce): lastWake is when the last
+	// wake-driven fetch ran, and trailing fires the fetch that serves the
+	// wakes merged since.
+	var (
+		lastWake     time.Time
+		trailing     *time.Timer
+		trailingC    <-chan time.Time
+		trailingVia  string
+		wakeDebounce = p.hub.wakeDebounce
+	)
+	defer func() {
+		if trailing != nil {
+			trailing.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-p.stopc:
 			return
+		case <-trailingC:
+			trailing, trailingC = nil, nil
+			lastWake = time.Now()
+			p.fetchWithVia(trailingVia)
+			trailingVia = ""
+			delay = p.nextDelay()
+			timer.Reset(delay)
 		case <-timer.C:
 			if !p.timerPollPaused() {
 				if ok, wait := p.hub.grantTurn(p); !ok {
@@ -1549,6 +1587,21 @@ func (p *poller) run() {
 			via := p.pendingVia
 			p.pendingVia = ""
 			p.mu.Unlock()
+			if wakeDebounce > 0 && !lastWake.IsZero() {
+				if since := time.Since(lastWake); since < wakeDebounce {
+					// Inside the window: merge into the trailing fetch. The
+					// first backend to ask names it, as requestFetch does.
+					if trailingVia == "" {
+						trailingVia = via
+					}
+					if trailing == nil {
+						trailing = time.NewTimer(wakeDebounce - since)
+						trailingC = trailing.C
+					}
+					continue
+				}
+			}
+			lastWake = time.Now()
 			p.fetchWithVia(via)
 			delay = p.nextDelay()
 			timer.Reset(delay)
@@ -1587,9 +1640,10 @@ func (p *poller) nextDelay() time.Duration {
 
 	if !floorUntil.IsZero() {
 		// Paused under the rate-limit floor: the next tick is the reset,
-		// spread a little so the fleet's catch-up reads do not land together.
+		// spread over one interval so the fleet's catch-up reads do not
+		// land together.
 		if wait := floorUntil.Sub(p.hub.now()); wait > 0 {
-			return wait + monitor.Jittered(floorCatchUpSpread)
+			return wait + spreadAfterReset(interval)
 		}
 	}
 
@@ -1630,15 +1684,24 @@ func (p *poller) nextDelay() time.Duration {
 		// The budget pace replaces the idle interval once it is longer, and
 		// may exceed the idle ceiling: near exhaustion the right wait is the
 		// time until the reset.
-		pace, _ := p.hub.paceInterval()
+		pace, stretched := p.hub.paceInterval()
 		if pace > ceiling {
 			ceiling = pace
 		}
-		if pace > d {
+		paced := pace > d
+		if paced {
 			d = pace
 		}
 		if d > ceiling {
 			d = ceiling
+		}
+		if paced && stretched {
+			// A pace that runs to the reset is a wait every poller shares:
+			// spread the reads after it. A shorter stretch is already
+			// spaced by grantTurn.
+			if reset, ok := p.budget.GraphQLResetAt(p.hub.now()); ok && d >= reset.Sub(p.hub.now()) {
+				d += spreadAfterReset(interval)
+			}
 		}
 	}
 	return d
@@ -1899,9 +1962,17 @@ func (p *poller) reportFailure(surface string, err error) {
 	p.mu.Unlock()
 }
 
-// floorCatchUpSpread is the delay after a budget reset before a paused
-// poller's catch-up read, jittered so the pollers do not all read at once.
-const floorCatchUpSpread = 15 * time.Second
+// spreadAfterReset returns a random offset in [0, interval) for a poller
+// whose wait ends at a budget reset. Every poller of every daemon on the
+// account waits for the same reset, so without it they all read in the same
+// second and spend the new window's first minutes at once. Spread over one
+// interval, they resume at the cadence they keep afterwards.
+func spreadAfterReset(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int63n(int64(interval)))
+}
 
 // holdForFloor reports whether this fetch must not run because it would spend
 // a budget under monitor.RateFloor, and records the reset to wait for. Every

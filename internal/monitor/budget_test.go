@@ -303,10 +303,12 @@ func TestBudgetGuard_FloorReadsRateLimitAtMostOncePerMinute(t *testing.T) {
 }
 
 // TestBudgetGuard_FloorLiftsAtTheReset: once the reset time passes, the
-// spent reading no longer describes the window and polling resumes.
+// spent reading no longer describes the window and polling resumes. The
+// reset comes 30 s after the reading, so the reading is still fresh when it
+// passes: the reset alone lifts the floor.
 func TestBudgetGuard_FloorLiftsAtTheReset(t *testing.T) {
 	now := time.Now()
-	reset := now.Add(time.Minute)
+	reset := now.Add(30 * time.Second)
 	store := ghcli.NewRateLimitStore()
 	store.Observe("github.com", coreHeaders(0, reset), now)
 	calls := 0

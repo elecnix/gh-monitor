@@ -324,7 +324,8 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 		hub.WithFailedRunLogFetcher(gh.FailedRunLogs(apiClientFactory)),
 		hub.WithRESTFallback(gh.RESTFallback(apiClientFactory)),
 		hub.WithIdleCeiling(idleCeiling),
-		hub.WithPauseWhenBrokerHealthy(pauseWhenHealthy))
+		hub.WithPauseWhenBrokerHealthy(pauseWhenHealthy),
+		hub.WithWakeDebounce(hub.DefaultWakeDebounce))
 	defer h.Stop()
 	if evlog != nil {
 		h.SetFetchObserver(daemonFetchObserver(evlog))

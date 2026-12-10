@@ -241,6 +241,21 @@ func (g *BudgetGuard) GraphQLExhausted(host string, now time.Time) (resetAt time
 	return r.Reset, true
 }
 
+// GraphQLResetAt returns the reset of the current GraphQL window from the
+// latest header reading, when one describes the current window.
+func (g *BudgetGuard) GraphQLResetAt(now time.Time) (time.Time, bool) {
+	if g == nil {
+		return time.Time{}, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	r, ok := g.currentReading("", now)
+	if !ok {
+		return time.Time{}, false
+	}
+	return r.Reset, true
+}
+
 // GraphQLRemaining returns the last-known GraphQL remaining/limit. A header
 // reading for the current window answers first. Otherwise the guard reads
 // GET /rate_limit, at most once per checkEvery. ok=false when neither source

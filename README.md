@@ -339,6 +339,10 @@ The daemon stops polling before it spends the account's last requests. When the 
 
 Each paused watch gets one `degraded` notice with `degraded_surface: "rate-limit-floor"` and the reset time in `degraded_reset_at`, and its timer and its wakes both wait for that reset. The first read after the reset is the catch-up read, announced by a notice that says polling resumed. For each budget, the daemon reads the headers of responses no older than a minute. Without one, it asks `GET /rate_limit`, which costs no budget, at most once a minute for all watches together.
 
+A watch that waits for a budget reset resumes at a random point within one interval after it. That holds for a pause under the floor and for a wait set by a spent GraphQL budget, so the daemons on an account don't all read in the same second when the window opens.
+
+A broker `check_run` or `check_suite` event names a repository and no pull request, so it wakes every watch on that repository, and one CI run posts dozens of them. The daemon lets each watch fetch on a wake at most once per 30 seconds. Wakes inside that window merge into one fetch at its end. That fetch reads the last event.
+
 `new-unresolved-threads` and `new-general-comments` events carry a rich `detail` body — the thread/comment location, author, text, a diff excerpt centered on the anchored line, and the exact commands to reply/resolve or 👍-acknowledge — so a consumer can act without extra API calls. In `--text` mode the PR label and commit SHA are wrapped in OSC-8 hyperlinks (clickable in supporting terminals, plain text elsewhere) and any `detail` body is printed, indented, beneath the message.
 
 Set `retriggerComments: true` in the preferences file to re-emit every open unresolved thread and general comment on _each_ poll (instead of only genuinely-new ones). This is chatty and effectively disables the idle backoff, so pair it with a longer `--interval`. Check/CI/review/commit/state events still de-duplicate normally.
