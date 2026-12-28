@@ -2014,8 +2014,9 @@ func (p *poller) holdForFloor(floor monitor.FloorState) bool {
 		p.broadcast(floorPauseNotice(p.label(), budget, why))
 	case !why.Low && wasPaused:
 		p.broadcast(monitor.Event{
-			Type:   monitor.EventDegraded,
-			Notice: fmt.Sprintf("✅ polling resumed on %s after the budget reset. This read catches up on the paused window", p.label()),
+			Type:            monitor.EventDegraded,
+			DegradedSurface: "rate-limit-floor",
+			Notice:          fmt.Sprintf("✅ polling resumed on %s after the budget reset. This read catches up on the paused window", p.label()),
 		})
 	}
 	return why.Low
@@ -2095,6 +2096,12 @@ func (p *poller) restWindowStart() time.Time {
 	return p.watchingSince
 }
 
+// restModeSurface is the degraded_surface of the notices that start and end
+// REST mode, so a consumer can pair them. It is not "graphql": the first REST
+// read ends an earlier GraphQL failure with a recovery notice for that surface,
+// while REST mode goes on.
+const restModeSurface = "rest-mode"
+
 // restModeNotice is the degraded notice that starts REST mode for the PR at
 // label. It lists what REST cannot read and, when the headers gave one, the
 // time the GraphQL budget resets. from is the last successful GraphQL read,
@@ -2111,7 +2118,7 @@ func restModeNotice(label string, resetAt, from time.Time) monitor.Event {
 	shed := monitor.TierStatus.ShedSurfaces()
 	ev := monitor.Event{
 		Type:             monitor.EventDegraded,
-		DegradedSurface:  "graphql",
+		DegradedSurface:  restModeSurface,
 		DegradedSurfaces: shed.Names(),
 	}
 	until := ""
@@ -2148,7 +2155,7 @@ func (p *poller) leaveRESTMode(tier monitor.QueryTier) {
 		return
 	}
 	p.setTier(tier)
-	ev := monitor.Event{Type: monitor.EventDegraded}
+	ev := monitor.Event{Type: monitor.EventDegraded, DegradedSurface: restModeSurface}
 	msg := fmt.Sprintf("✅ reading PR state over GraphQL again on %s", p.label())
 	if !from.IsZero() {
 		ev.DegradedFrom = from.UTC().Format(time.RFC3339)

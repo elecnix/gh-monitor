@@ -145,6 +145,8 @@ func TestDegradation_MultiSurfaceRecoveryAnnouncesEverySurfaceSorted(t *testing.
 
 	notices := d.success("o/r#1", time.Now())
 	require.Len(t, notices, 2, "every degraded surface recovers separately")
+	assert.Equal(t, "graphql", notices[0].DegradedSurface)
+	assert.Equal(t, "rest", notices[1].DegradedSurface)
 	assert.Contains(t, notices[0].Notice, "(graphql)")
 	assert.Contains(t, notices[1].Notice, "(rest)")
 	assert.Less(t, notices[0].Notice, notices[1].Notice, "recovery notices are emitted in sorted surface order")

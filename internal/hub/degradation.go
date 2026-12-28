@@ -122,8 +122,9 @@ func (d *degradation) success(label string, now time.Time) []monitor.Event {
 	notices := make([]monitor.Event, 0, len(out))
 	for _, surface := range out {
 		ev := monitor.Event{
-			Type:   monitor.EventDegraded,
-			Notice: fmt.Sprintf("✅ API recovered (%s) on %s", surface, label),
+			Type:            monitor.EventDegraded,
+			DegradedSurface: surface,
+			Notice:          fmt.Sprintf("✅ API recovered (%s) on %s", surface, label),
 		}
 		// The declaration consumes the window: clearBlindWindow read and
 		// cleared, so only the first surface to recover carries the interval.

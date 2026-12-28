@@ -152,7 +152,9 @@ type Event struct {
 	PollMode string `json:"poll_mode,omitempty"`
 
 	// DegradedSurface is set on EventDegraded to indicate which API surface
-	// could not be read: "rest", "graphql", or "both".
+	// could not be read: "rest", "graphql", or "both". The hub also names the
+	// two states it announces: "rest-mode" and "rate-limit-floor". A recovery
+	// notice from the hub names the surface of the failure it ends.
 	DegradedSurface string `json:"degraded_surface,omitempty"`
 
 	// DegradedMessage carries the error detail for EventDegraded.
