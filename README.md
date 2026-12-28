@@ -797,6 +797,8 @@ The daemon writes its own activity into the same log, so the polling itself is v
 - `{"kind":"hub-failover", ...}` — a watch that fell back from a sub-daemon to the hub: the target, the sub-daemon it came from (`from`), and why. The fallback is not free — the sub-daemon served the watch at no API cost, and the hub takes over with a poll.
 - `{"kind":"watch-end", ...}` — a watch stream that ended: the target, `reason`, the `closing` sentence the daemon gave the client when it closed the stream itself, and `served_ms`, how long the stream lived. `reason` separates `client-gone` (the client hung up) from `server-closing` (the daemon stopped, reloaded, or handed its socket to a successor) and `write-failed` (a frame it could not deliver). A client that reconnects reports only that its stream ended, so this is the record that says whether the stream ended at the proxy in front of the daemon or at the daemon itself ([#223](https://github.com/elecnix/gh-monitor/issues/223)).
 
+The daemon also writes one line to stderr for each successful PR read, even with the event log off. It names the PR, the query tier and the number of unresolved threads before filtering. `unresolved_threads=unread` means the read omitted review threads. A detached daemon discards stderr.
+
 ### Checking which build is running
 
 After an upgrade, ask the binary itself:

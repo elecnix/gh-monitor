@@ -561,6 +561,81 @@ func assertNoDegraded(t *testing.T, ch <-chan backend.Update, timeout time.Durat
 	}
 }
 
+func TestPRReadLogDistinguishesZeroThreadsFromUnread(t *testing.T) {
+	var log strings.Builder
+	pr := prFixture(nil)
+	pr.ReviewThreads.Nodes = []monitor.ReviewThread{{ID: "done", IsResolved: true}}
+	h := New(func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return pr, nil
+	}, nil, time.Hour, nil, WithPRReadLog(&log))
+	t.Cleanup(h.Stop)
+	for range h.Once(t.Context(), testHubTarget(), testHubOpts()) {
+	}
+	assert.Contains(t, log.String(), "o/r#7: tier=TierFull unresolved_threads=0")
+}
+
+// A read retried without reviews must not turn the absence of a thread
+// field into an empty thread list (issue #271).
+func TestPoller_QueryCostRetryCarriesForwardThreads(t *testing.T) {
+	svc := &monitor.Service{API: &rateLimitAPIStub{remaining: 750, limit: 5000}}
+	budget := monitor.NewBudgetGuard(svc, time.Minute)
+	var log strings.Builder
+	thread := func(id string) monitor.ReviewThread {
+		return monitor.ReviewThread{ID: id, Path: "a.go", Comments: monitor.CommentNodes{Nodes: []monitor.Comment{{ID: "c" + id}}}}
+	}
+	var calls atomic.Int32
+	h := New(func(_ context.Context, _ resolver.Identity, tier monitor.QueryTier) (any, error) {
+		switch calls.Add(1) {
+		case 1:
+			pr := pendingRunPR()
+			pr.ReviewThreads.Nodes = []monitor.ReviewThread{thread("t1")}
+			return pr, nil
+		case 2:
+			return nil, &ghcli.GraphQLError{Errors: []ghcli.GraphQLErrorEntry{
+				{Message: "Something went wrong while executing your query. Your query exceeded the resource limits"},
+			}}
+		case 3:
+			assert.Equal(t, monitor.TierNoReviews, tier)
+			return prWithHeadChecks([]monitor.CheckSuite{actionsSuite("COMPLETED", "SUCCESS")}), nil
+		default:
+			pr := prWithHeadChecks([]monitor.CheckSuite{actionsSuite("COMPLETED", "SUCCESS")})
+			pr.ReviewThreads.Nodes = []monitor.ReviewThread{thread("t1"), thread("t2")}
+			return pr, nil
+		}
+	}, nil, time.Hour, budget, WithPRReadLog(&log))
+	t.Cleanup(h.Stop)
+	ch, cancel := h.SubscribePR(t.Context(), testHubTarget(), testHubOpts())
+	t.Cleanup(cancel)
+	first := collectUpdates(ch, 300*time.Millisecond)
+	require.True(t, hasType(first, monitor.EventNewUnresolvedThreads))
+
+	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
+	got := collectUpdates(ch, 300*time.Millisecond)
+	require.True(t, hasType(got, monitor.EventCIAllGreen))
+	for _, u := range got {
+		if u.Event.Type == monitor.EventCIAllGreen {
+			status := u.Status.(*monitor.PRStatus)
+			assert.True(t, status.ShedSurfaces.Has(monitor.SurfaceReviewThreads))
+			assert.Len(t, status.UnresolvedThreads, 1)
+		}
+	}
+	_, ok := noticeContaining(got, "review threads")
+	assert.True(t, ok, "the watch must hear which surfaces the cheaper read dropped")
+	assert.Contains(t, log.String(), "tier=TierNoAnnotations unresolved_threads=1")
+	assert.Contains(t, log.String(), "tier=TierNoReviews unresolved_threads=unread")
+
+	// When a read includes threads again, only the new one is news.
+	require.NoError(t, h.RefreshPR(monitor.IdentityOf(testHubTarget())))
+	var threads []backend.ThreadSummary
+	for _, u := range collectUpdates(ch, 300*time.Millisecond) {
+		if u.Event.Type == monitor.EventNewUnresolvedThreads {
+			threads = append(threads, u.Event.Threads...)
+		}
+	}
+	require.Len(t, threads, 1)
+	assert.Equal(t, "t2", threads[0].ID)
+}
+
 // TestPoller_TierNoticeOnLowBudget verifies the poller sheds surfaces and
 // says so loudly when the advisory GraphQL budget is low, and that the fetch
 // receives the shed tier. A low remaining (2% of limit) maps to

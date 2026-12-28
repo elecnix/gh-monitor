@@ -323,6 +323,7 @@ func runDaemon(cmd *cobra.Command, socket string, interval time.Duration) error 
 	h := hub.New(fetch, rulesetFn, interval, budget,
 		hub.WithFailedRunLogFetcher(gh.FailedRunLogs(apiClientFactory)),
 		hub.WithRESTFallback(gh.RESTFallback(apiClientFactory)),
+		hub.WithPRReadLog(os.Stderr),
 		hub.WithIdleCeiling(idleCeiling),
 		hub.WithPauseWhenBrokerHealthy(pauseWhenHealthy),
 		hub.WithWakeDebounce(hub.DefaultWakeDebounce))

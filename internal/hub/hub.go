@@ -16,9 +16,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,6 +93,33 @@ func WithRESTFallback(fn RESTFallbackFunc) Option {
 	return func(h *Hub) { h.restFallback = fn }
 }
 
+// WithPRReadLog records the coverage of each successful PR read, once per
+// fetch, even when no events are emitted. The writer must be safe for
+// concurrent use by different pollers.
+func WithPRReadLog(w io.Writer) Option {
+	return func(h *Hub) { h.prReadLog = w }
+}
+
+// Count unresolved threads in the response before subscriber filtering.
+// A cheaper query that omitted the field did not see a count of zero.
+func (h *Hub) logPRRead(id resolver.Identity, tier monitor.QueryTier, raw any) {
+	pr, ok := raw.(*monitor.PullRequest)
+	if h.prReadLog == nil || !ok || pr == nil {
+		return
+	}
+	count := "unread"
+	if tier.HasReviews() {
+		n := 0
+		for _, thread := range pr.ReviewThreads.Nodes {
+			if !thread.IsResolved {
+				n++
+			}
+		}
+		count = strconv.Itoa(n)
+	}
+	_, _ = fmt.Fprintf(h.prReadLog, "gh-monitor: %s: tier=%s unresolved_threads=%s\n", labelFor(keyOf(id), id), tier, count)
+}
+
 // WithIdleCeiling overrides the idle-backoff ceiling every poller uses —
 // the idlePollCeiling preference (issue #90). It replaces
 // monitor.MaxIdleInterval for all targets, broker-healthy or not; a value
@@ -137,6 +166,7 @@ type Hub struct {
 	// restFallback reads a PR over REST while GraphQL is rate limited; nil
 	// disables REST mode.
 	restFallback RESTFallbackFunc
+	prReadLog    io.Writer
 	// idleCeiling is the configured idle-backoff ceiling (idlePollCeiling,
 	// issue #90); 0 means monitor.MaxIdleInterval.
 	idleCeiling            time.Duration
@@ -720,6 +750,7 @@ func (h *Hub) Once(ctx context.Context, t backend.Target, opts backend.WatchOpti
 			}
 			return
 		}
+		h.logPRRead(identity, fetchTier, raw)
 		// A one-shot read is a fetch too, and it is the most expensive one
 		// a watch makes: it runs at the full tier, and it is the backlog
 		// every routed watch pays for (issue #122). The observer is told
@@ -1885,17 +1916,8 @@ func (p *poller) fetchWithVia(via string) {
 		}
 	}
 
-	// Select the tier from the advisory GraphQL budget (TierFull when no
-	// guard is wired) and say loudly when the watched surfaces change. In
-	// REST mode the tier stays at TierStatus until GraphQL answers again.
-	tier := p.selectTier()
-	p.mu.Lock()
-	changed := tier != p.tier && p.restNotice == nil
-	p.mu.Unlock()
-	if changed {
-		p.applyTier(tier)
-	}
-
+	requested := p.selectTier()
+	tier := requested
 	curr, err := fetch(ctx, p.identity, tier)
 	p.budget.Spend(tier)
 	if err != nil {
@@ -1930,6 +1952,16 @@ func (p *poller) fetchWithVia(via string) {
 		}
 	}
 	p.leaveRESTMode(tier)
+	// Announce the tier that answered. A query-cost retry can drop review
+	// threads, and announcing the requested tier before every retry would
+	// report a recovery even when the cheaper query is still the only one
+	// that succeeds.
+	p.mu.Lock()
+	changed := tier != p.tier
+	p.mu.Unlock()
+	if changed && p.traits.tiered {
+		p.applyTier(tier, tier != requested)
+	}
 	// The poll's cost is its tier's base plus whatever the read spent beyond
 	// it — the follow-up pages that read review threads older than the newest
 	// 25 (issue #252), or check suites older than the newest 50, whichever
@@ -2194,6 +2226,7 @@ func (p *poller) setTier(tier monitor.QueryTier) {
 // comparison it already makes for the idle backoff is exactly the "did
 // anything change" answer, so the observation costs one string compare.
 func (p *poller) deliver(curr any, tier monitor.QueryTier) {
+	p.hub.logPRRead(p.identity, tier, curr)
 	// A successful fetch ends every degraded episode this poller has in
 	// flight: announce the recovery before the fresh snapshot, so a
 	// consumer never reads the outage as ongoing past this point. The ledger
@@ -2270,7 +2303,7 @@ func (p *poller) selectTier() monitor.QueryTier {
 // monitoring has resumed). Ref/commit targets surface checks only, so — like
 // runRef — the shed is logged, not notified. A watcher that quietly shed
 // surfaces would turn a missing signal into an apparent all-clear.
-func (p *poller) applyTier(tier monitor.QueryTier) {
+func (p *poller) applyTier(tier monitor.QueryTier, retried bool) {
 	p.setTier(tier)
 
 	if p.key.kind == backend.KindRef || p.key.kind == backend.KindCommit {
@@ -2283,7 +2316,9 @@ func (p *poller) applyTier(tier monitor.QueryTier) {
 
 	shed := tier.ShedSurfaces()
 	var msg string
-	if len(shed) > 0 {
+	if retried {
+		msg = fmt.Sprintf("⚠️ GraphQL budget on %s: the query exceeded its resource limit. The retry did not read %s", p.label(), shed)
+	} else if len(shed) > 0 {
 		msg = fmt.Sprintf("⚠️ GraphQL budget low on %s: no longer watching %s until the budget recovers; PR status and check outcomes remain watched",
 			p.label(), shed)
 	} else {
