@@ -14,6 +14,7 @@ import (
 	"github.com/elecnix/gh-monitor/backend"
 	"github.com/elecnix/gh-monitor/backend/remote"
 	"github.com/elecnix/gh-monitor/internal/ghcli"
+	"github.com/elecnix/gh-monitor/internal/monitor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -368,6 +369,29 @@ func TestMonitorUntilPrintsTheWholeFirstPollBatch(t *testing.T) {
 		"the thread follows the trigger in the same batch and must still print")
 	assert.Contains(t, types, "new-general-comments",
 		"the comment follows the trigger in the same batch and must still print")
+}
+
+// CI goes green in the same read that first sees the thread. Both
+// updates must reach stdout even if the first one satisfies --until.
+func TestMonitorGreenAndNewThreadInOnePoll(t *testing.T) {
+	consumer := monitor.NewPRConsumer(monitor.RunOptions{})
+	var updates []backend.Update
+	poll := func(status *monitor.PRStatus) {
+		add, flush := backend.Batch(func(u backend.Update) { updates = append(updates, u) })
+		consumer.Consume(status, add)
+		flush()
+	}
+	head := backend.CommitSummary{Oid: "abcdef1"}
+	poll(&monitor.PRStatus{State: "OPEN", LastCommit: head, PendingChecks: []string{"build"}})
+	poll(&monitor.PRStatus{
+		State: "OPEN", LastCommit: head, SuccessfulChecks: []string{"build"},
+		UnresolvedThreads: []backend.ThreadSummary{{ID: "t1", Path: "a.go", CommentIDs: []string{"c1"}}},
+	})
+	for _, args := range [][]string{nil, {"--until", "ci-all-green,new-unresolved-threads"}} {
+		out, err := runUntilAny(t, updates, args...)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"first-poll", "ci-all-green", "new-unresolved-threads"}, notificationTypes(t, out))
+	}
 }
 
 // TestMonitorUntilExitsAtTheEndOfTheTriggeringBatch pins where the watch
