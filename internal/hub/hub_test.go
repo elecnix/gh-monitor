@@ -890,13 +890,10 @@ func TestPoller_RecoveryWithoutBlindWindowDeclaresNothing(t *testing.T) {
 		"a healthy watch emits no degraded events at all")
 }
 
-// TestHub_SetBrokerHealth_BroadcastsOnceOnTransition verifies the loud
-// signal a broker-backed watcher must give per the module's "absence is not
-// success" guidance: every health transition reaches every subscriber
-// exactly once, and re-reporting the same state a second time (a duplicate
-// OnState call, or the daemon re-affirming the same health) does not spam a
-// second notice.
-func TestHub_SetBrokerHealth_BroadcastsOnceOnTransition(t *testing.T) {
+// TestHub_SetBrokerHealth_TellsNoSubscriber: a health transition changes how
+// the hub polls and is no notice (issue #268). The daemon announces an outage
+// that lasts through BroadcastNotice.
+func TestHub_SetBrokerHealth_TellsNoSubscriber(t *testing.T) {
 	h := New(func(ctx context.Context, _ resolver.Identity, _ monitor.QueryTier) (any, error) {
 		return prFixture(nil), nil
 	}, nil, time.Hour, nil)
@@ -909,19 +906,10 @@ func TestHub_SetBrokerHealth_BroadcastsOnceOnTransition(t *testing.T) {
 	t.Cleanup(cancelSub)
 	_ = collect(ch, 100*time.Millisecond) // drain the first-poll
 
-	h.SetBrokerHealth(true, "")
-	gotHealthy := collect(ch, 100*time.Millisecond)
-	require.Len(t, gotHealthy, 1, "a health transition must broadcast exactly one notice")
-	assert.Equal(t, string(monitor.EventDegraded), gotHealthy[0])
-
-	// Re-affirming the same state must not broadcast again.
-	h.SetBrokerHealth(true, "")
-	gotRepeat := collect(ch, 50*time.Millisecond)
-	assert.Empty(t, gotRepeat, "reporting the same health twice must not double-broadcast")
-
-	h.SetBrokerHealth(false, "connection lost: EOF")
-	gotDegraded := collect(ch, 100*time.Millisecond)
-	require.Len(t, gotDegraded, 1, "the degrade transition must also broadcast exactly one notice")
+	h.SetBrokerHealth(true)
+	assert.Empty(t, collect(ch, 100*time.Millisecond), "connecting is not news")
+	h.SetBrokerHealth(false)
+	assert.Empty(t, collect(ch, 100*time.Millisecond), "neither is a drop, until it lasts")
 }
 
 // TestHub_BrokerHealthy_ReflectsLastSetState verifies BrokerHealthy answers
@@ -939,12 +927,12 @@ func TestHub_BrokerHealthy_ReflectsLastSetState(t *testing.T) {
 	assert.Zero(t, cap)
 
 	h.SetBrokerIdleCap(30 * time.Minute)
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 	healthy, cap = h.BrokerHealthy()
 	assert.True(t, healthy)
 	assert.Equal(t, 30*time.Minute, cap)
 
-	h.SetBrokerHealth(false, "boom")
+	h.SetBrokerHealth(false)
 	healthy, _ = h.BrokerHealthy()
 	assert.False(t, healthy)
 }
@@ -993,7 +981,7 @@ func TestPoller_NextDelayHonoursBrokerExtendedCap(t *testing.T) {
 
 	h.SetBrokerIdleCap(2 * time.Hour)
 	h.SetBrokerCoverage(coverAll{})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 	withBroker := p.nextDelay()
 
 	assert.Greater(t, withBroker, withoutBroker,
@@ -1015,7 +1003,7 @@ func TestPoller_RevertsToNormalCadenceWhenBrokerDegrades(t *testing.T) {
 
 	h.SetBrokerIdleCap(time.Hour) // deliberately huge: a bug that keeps using it would starve the test
 	h.SetBrokerCoverage(coverAll{})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -1024,9 +1012,8 @@ func TestPoller_RevertsToNormalCadenceWhenBrokerDegrades(t *testing.T) {
 	_ = collect(ch, 60*time.Millisecond) // let noChange grow well past 3
 
 	// Kill the broker transport.
-	h.SetBrokerHealth(false, "connection lost: EOF")
-	got := collect(ch, 60*time.Millisecond)
-	require.Contains(t, got, string(monitor.EventDegraded), "the degrade must reach the subscriber as a loud notice")
+	h.SetBrokerHealth(false)
+	_ = collect(ch, 60*time.Millisecond)
 
 	h.mu.Lock()
 	var p *poller

@@ -158,6 +158,9 @@ func newCovRig(t *testing.T, ctx context.Context, safety time.Duration, preload 
 	tr, _ := remote.ParseEndpoint("unix:" + sock)
 	r.reg.Track("broker", tr)
 	r.reg.Probe(ctx)
+	// The first full set starts an epoch. A watch that began before it would
+	// see the epoch change under it, which reads as a restarted sub-daemon.
+	eventually(t, "the first coverage set", func() bool { return r.cmap.Epoch("fakebroker") > 0 })
 	r.rs = RoutingSource{Reg: r.reg, Fallback: r.hub, SafetyInterval: safety}
 	return r
 }

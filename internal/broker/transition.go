@@ -25,8 +25,10 @@ const (
 	// TransitionOutage records the moment a degraded transport passed the
 	// outage threshold. It is raised once per episode.
 	TransitionOutage TransitionKind = "outage"
-	// TransitionRecovered records a session connecting after an outage
-	// notice. It closes the episode the outage opened.
+	// TransitionRecovered records a session that has held for the stable
+	// period after an outage notice. It closes the episode the outage opened.
+	// A session that drops sooner continues the episode, so a connection that
+	// flaps raises one outage and one recovery, not a pair per flap.
 	TransitionRecovered TransitionKind = "recovered"
 )
 
@@ -47,13 +49,17 @@ type Transition struct {
 	// degraded transition it is the attempt that failed. On an outage or a
 	// recovered transition it is the number of failed attempts so far.
 	Attempt int
-	// Err is the error that ended the session. Degraded only.
+	// Err is the error that ended the session. On an outage it is the latest
+	// one. Degraded and outage only.
 	Err error
 	// RetryIn is the delay before the next attempt. Degraded only.
 	RetryIn time.Duration
 	// Since is when the current episode began: the first failure after the
 	// last healthy session. Degraded, outage, and recovered only.
 	Since time.Time
+	// HealthyAt is when the session that closed the episode connected.
+	// Recovered only.
+	HealthyAt time.Time
 }
 
 // Host returns the endpoint's host name. A bare IoT Core host name is

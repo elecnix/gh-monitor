@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"io"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,8 +30,8 @@ import (
 //     only for the backlog it hands over;
 //   - the relay's repository is served by the hub, whose timer is paused while
 //     the relay is healthy, so it costs one fetch (the backlog) and no more;
-//   - when the relay drops, its watch gets a visible degraded notice and polling
-//     resumes at once, while the child's watch is untouched.
+//   - when the relay drops, polling resumes at once for its watch, without a
+//     notice (issue #268), while the child's watch is untouched.
 func TestRelayAndSubdaemonServeDifferentOwnersAtOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -56,7 +55,7 @@ func TestRelayAndSubdaemonServeDifferentOwnersAtOnce(t *testing.T) {
 	cov := broker.NewCoverage(time.Hour)
 	h.SetBrokerCoverage(cov)
 	require.True(t, cov.Note("relay", "repo"))
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	// The child: a sub-daemon that vouches for child/repo.
 	sub := &holdingSubdaemonSource{resumeIDs: make(chan string, 4)}
@@ -110,20 +109,16 @@ func TestRelayAndSubdaemonServeDifferentOwnersAtOnce(t *testing.T) {
 	assert.Equal(t, childBacklog, count("child"), "the hub must not poll what the child covers")
 	assert.Equal(t, int64(1), sub.watches.Load(), "the child serves its owner")
 
-	// The relay goes away: a loud notice, and polling resumes.
-	h.SetBrokerHealth(false, "relay unreachable")
-	require.Eventually(t, func() bool {
-		seenMu.Lock()
-		defer seenMu.Unlock()
-		for _, u := range relayEvents {
-			if u.Event.Type == backend.EventDegraded && strings.Contains(u.Event.Notice, "relay unreachable") {
-				return true
-			}
-		}
-		return false
-	}, 3*time.Second, 10*time.Millisecond, "the relay's watch must be told polling took over")
+	// The relay goes away: polling resumes. The notice waits for the outage to
+	// last, which transportObserver decides.
+	h.SetBrokerHealth(false)
 	require.Eventually(t, func() bool { return count("relay") >= 3 }, 3*time.Second, 10*time.Millisecond,
 		"polling resumes for the relay's repository")
 	assert.Equal(t, childBacklog, count("child"), "the relay's outage does not move the child's repository onto the hub")
 	assert.Zero(t, childEvents.Load(), "the relay's outage is not announced on the child's watch")
+	seenMu.Lock()
+	defer seenMu.Unlock()
+	for _, u := range relayEvents {
+		assert.NotEqual(t, backend.EventDegraded, u.Event.Type, "a drop alone is not announced: %q", u.Event.Notice)
+	}
 }

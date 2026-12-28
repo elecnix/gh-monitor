@@ -56,10 +56,11 @@ type noticeBroadcaster interface {
 // to every watching client through the hub. The watcher serializes the
 // calls, so the one-failure latch needs no lock.
 //
-// The loss of a connection already reaches the clients through
-// SetBrokerHealth. The outage notice is the second, distinct one: it says
-// the transport has stayed down past the threshold and the watch is served
-// by polling until further notice. The recovered notice closes it.
+// A lost connection is a log record and nothing more: most heal on the first
+// retry, and the hub reads its targets again on both ends of the drop (issue
+// #268). The outage notice is the first a client hears: the transport has
+// stayed down past the threshold and the watch is served by polling until
+// further notice. The recovered notice closes it.
 func transportObserver(h noticeBroadcaster, w *transportlog.Writer, stderr io.Writer) func(broker.Transition) {
 	failed := false
 	return func(t broker.Transition) {
@@ -83,17 +84,22 @@ func transportObserver(h noticeBroadcaster, w *transportlog.Writer, stderr io.Wr
 // failed, and what that means for the watch: a comment or review posted
 // while the transport is down arrives at the next poll, not as it happens.
 func outageNotice(t broker.Transition) string {
+	cause := ""
+	if t.Err != nil {
+		// A connect error can quote the presigned URL, which is a credential.
+		cause = "; last error: " + broker.Redact(t.Err.Error())
+	}
 	return fmt.Sprintf(
-		"⚠️ broker transport down for %s after %d failed reconnect attempts (since %s): this watch is falling back to polling; a comment or review posted while it is down arrives at the next poll, not as it happens",
-		t.At.Sub(t.Since).Round(time.Second), t.Attempt, t.Since.UTC().Format(time.RFC3339))
+		"⚠️ broker transport down for %s after %d failed reconnect attempts (since %s): this watch is falling back to polling; a comment or review posted while it is down arrives at the next poll, not as it happens%s",
+		t.At.Sub(t.Since).Round(time.Second), t.Attempt, t.Since.UTC().Format(time.RFC3339), cause)
 }
 
-// recoveredNotice closes the outage: the wake path is back, and anything
-// posted during the outage was observed by polling only.
+// recoveredNotice closes the outage: the wake path is back and has held, and
+// anything posted during the outage was observed by polling only.
 func recoveredNotice(t broker.Transition) string {
 	return fmt.Sprintf(
-		"✅ broker transport recovered after %s down (%d attempts, since %s): wake events resume; anything posted during the outage was observed by polling only",
-		t.At.Sub(t.Since).Round(time.Second), t.Attempt, t.Since.UTC().Format(time.RFC3339))
+		"✅ broker transport recovered: connected since %s, after an outage that began %s (%d failed attempts); wake events resume, and anything posted during the outage was observed by polling only",
+		t.HealthyAt.UTC().Format(time.RFC3339), t.Since.UTC().Format(time.RFC3339), t.Attempt)
 }
 
 // doctorNow is doctor's clock for the transport ages. A variable so a test

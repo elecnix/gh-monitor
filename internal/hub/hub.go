@@ -188,6 +188,9 @@ type Hub struct {
 	// extended idle-poll ceiling. See SetBrokerHealth and SetBrokerIdleCap.
 	brokerMu      sync.RWMutex
 	brokerHealthy bool
+	// brokerSeen is set once the transport has connected, which tells a
+	// reconnect from the first connect.
+	brokerSeen    bool
 	brokerIdleCap time.Duration // 0 = broker integration not enabled
 	// brokerCoverage answers which repositories the wake path actually
 	// reaches. nil means "unknown", which covers nothing — see brokerCovers.
@@ -802,62 +805,46 @@ func (h *Hub) brokerCovers(owner, repo string) bool {
 // say whether the broker or plain polling now serves a watch.
 func (h *Hub) BrokerCovers(owner, repo string) bool { return h.brokerCovers(owner, repo) }
 
-// SetBrokerHealth records the broker transport's connection state and, on
-// every transition, broadcasts a loud notice to every active subscriber
-// across every poller — never silently. This is the "absence is not
-// success" guarantee the transport exists to honour at the daemon level: a
-// subscriber must be able to tell whether the low-latency wake path is live
-// or whether interval polling alone is currently doing the work, because
-// each state calls for a different response from whatever reads the
-// notification stream. detail (typically an error's message) is appended
-// to a degraded notice when non-empty; it is ignored for a healthy one.
+// SetBrokerHealth records the broker transport's connection state. It tells no
+// subscriber: a connection that drops and heals within seconds is not news, and
+// a notice per drop taught readers to ignore the one that matters (issue #268).
+// The daemon announces an outage that lasts through BroadcastNotice.
 //
-//	A transition to unhealthy takes effect on the very next poll: nextDelay
+// The silence holds because no change is lost to it. Every transition reads:
 //
-// stops honouring the extended idle cap immediately, so a lost broker
-// connection is followed by normal polling within one cycle, not a stale
-// extended wait computed while the broker still looked healthy. The
-// transition itself also wakes every poller, so the first post-degrade fetch
-// happens now rather than at whatever tick was scheduled while the wake path
-// still looked live — with pollWhenBrokerHealthy: false (issue #90) that
-// tick can be arbitrarily far away.
+//   - Losing the connection wakes every poller, so the safety net re-engages
+//     now rather than at a tick scheduled while the wake path looked live. With
+//     pollWhenBrokerHealthy: false (issue #90) that tick can be arbitrarily far
+//     away. nextDelay stops honouring the extended idle cap on its next call.
+//   - Regaining it wakes the pollers whose repositories the broker covers. An
+//     event sent while the connection was down is not replayed, and those are
+//     the pollers that would otherwise wait for one. The first connect of a
+//     daemon has no gap to close, so it wakes nobody.
+//
+// The poller's wake debounce spaces these reads when the connection flaps.
 //
 // Health is necessary but never sufficient for suppressing a poll: a healthy
 // transport only affects the cadence of repositories SetBrokerCoverage vouches
 // for.
-func (h *Hub) SetBrokerHealth(healthy bool, detail string) {
+func (h *Hub) SetBrokerHealth(healthy bool) {
 	h.brokerMu.Lock()
 	changed := h.brokerHealthy != healthy
+	reconnected := changed && healthy && h.brokerSeen
 	h.brokerHealthy = healthy
+	h.brokerSeen = h.brokerSeen || healthy
 	h.brokerMu.Unlock()
-	if !changed {
-		return
-	}
-
-	var msg string
-	if healthy {
-		msg = "✅ broker transport connected: PR/CI updates arrive as they happen for the repositories it carries events for; every other repository keeps its normal polling cadence"
-	} else {
-		msg = "⚠️ broker transport degraded — falling back to interval polling until it reconnects"
-		if detail != "" {
-			msg += ": " + detail
-		}
-	}
-	h.broadcastAll(monitor.Event{
-		Type:   monitor.EventDegraded,
-		Notice: msg,
-	})
-	if !healthy {
-		// Insurance polling resumes now: wake every poller for an immediate
-		// fetch instead of waiting out a pause-era tick. Non-blocking sends;
-		// a poller mid-fetch picks the wake up on its next loop iteration.
-		h.wakeAll()
+	switch {
+	case changed && !healthy:
+		h.wakePollers(func(*poller) bool { return true })
+	case reconnected:
+		h.wakePollers(func(p *poller) bool { return h.brokerCovers(p.identity.Owner, p.identity.Repo) })
 	}
 }
 
-// wakeAll queues a refresh wake on every active poller. Used on the broker's
-// healthy→degraded transition so the safety-net path re-engages immediately.
-func (h *Hub) wakeAll() {
+// wakePollers queues a refresh wake on every active poller that want accepts.
+// The sends do not block: a poller in the middle of a fetch picks the wake up on
+// its next loop iteration.
+func (h *Hub) wakePollers(want func(*poller) bool) {
 	h.mu.Lock()
 	pollers := make([]*poller, 0, len(h.pollers))
 	for _, p := range h.pollers {
@@ -865,7 +852,9 @@ func (h *Hub) wakeAll() {
 	}
 	h.mu.Unlock()
 	for _, p := range pollers {
-		wakeOnce(p.wake)
+		if want(p) {
+			wakeOnce(p.wake)
+		}
 	}
 }
 
@@ -882,7 +871,7 @@ func (h *Hub) BrokerHealthy() (healthy bool, idleCap time.Duration) {
 // poller. The daemon uses it for the broker transport's outage and recovered
 // notices (issue #223), which say that a watch is served by polling for the
 // time being, and when that ended. The notice is a degraded-type update that
-// carries only its text, like the broker health notice.
+// carries only its text.
 func (h *Hub) BroadcastNotice(notice string) {
 	h.broadcastAll(monitor.Event{
 		Type:   monitor.EventDegraded,
@@ -891,7 +880,7 @@ func (h *Hub) BroadcastNotice(notice string) {
 }
 
 // broadcastAll fans an event out to every subscriber of every active
-// poller — used for hub-wide notices (broker health) rather than a single
+// poller — used for hub-wide notices (a broker outage) rather than a single
 // poller's own degraded/tier-shed broadcasts.
 func (h *Hub) broadcastAll(ev monitor.Event) {
 	h.mu.Lock()
