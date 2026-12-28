@@ -47,21 +47,27 @@ func Render(u backend.Update, p prefs.Preferences, interval time.Duration) Notif
 		Now:      func() time.Time { return u.At },
 	}
 
-	// A notice carries its own fully-rendered message: there is no target
-	// state to interpolate, so no template applies.
-	if u.Event.Notice != "" {
-		return Notification{
-			Type:            string(u.Event.Type),
-			PRLabel:         degradedLabel(opts),
-			Message:         u.Event.Notice,
-			Timestamp:       u.At,
-			Connection:      u.Event.Connection,
-			ConnectionCause: u.Event.ConnectionCause,
-			ConnectionSince: u.Event.ConnectionSince,
-		}
-	}
-	if u.Event.Type == EventDegraded {
+	if u.Event.Notice != "" || u.Event.Type == EventDegraded {
 		label := degradedLabel(opts)
+		n := Notification{
+			Type:             string(u.Event.Type),
+			PRLabel:          label,
+			Message:          u.Event.Notice,
+			Timestamp:        u.At,
+			Connection:       u.Event.Connection,
+			ConnectionCause:  u.Event.ConnectionCause,
+			ConnectionSince:  u.Event.ConnectionSince,
+			DegradedSurface:  u.Event.DegradedSurface,
+			DegradedSurfaces: u.Event.DegradedSurfaces,
+			DegradedFrom:     u.Event.DegradedFrom,
+			DegradedTo:       u.Event.DegradedTo,
+			DegradedResetAt:  u.Event.DegradedResetAt,
+		}
+		// A notice already carries its own message, so no template applies.
+		if n.Message != "" {
+			return n
+		}
+
 		// degradedSurfaces names the watched-surface guarantees the degraded
 		// read stopped delivering (issue #98) — a failed PR query can
 		// suppress check outcomes even though the tier system never sheds
@@ -74,25 +80,16 @@ func Render(u backend.Update, p prefs.Preferences, interval time.Duration) Notif
 			"degradedMessage":  u.Event.DegradedMessage,
 			"degradedSurfaces": strings.Join(u.Event.DegradedSurfaces, ", "),
 		}
-		msg := ""
 		if tpl := p.Templates[string(EventDegraded)]; tpl != "" && tpl != prefs.DefaultPreferences().Templates[string(EventDegraded)] {
-			msg = prefs.Interpolate(tpl, vars)
+			n.Message = prefs.Interpolate(tpl, vars)
 		} else {
-			msg = fmt.Sprintf("⚠️ API degraded (%s) on %s: %s",
+			n.Message = fmt.Sprintf("⚠️ API degraded (%s) on %s: %s",
 				u.Event.DegradedSurface, label, u.Event.DegradedMessage)
 			if len(u.Event.DegradedSurfaces) > 0 {
-				msg += "; no longer delivering: " + vars["degradedSurfaces"]
+				n.Message += "; no longer delivering: " + vars["degradedSurfaces"]
 			}
 		}
-		return Notification{
-			Type:            string(EventDegraded),
-			PRLabel:         label,
-			Message:         msg,
-			Timestamp:       u.At,
-			Connection:      u.Event.Connection,
-			ConnectionCause: u.Event.ConnectionCause,
-			ConnectionSince: u.Event.ConnectionSince,
-		}
+		return n
 	}
 
 	typ := string(u.Event.Type)

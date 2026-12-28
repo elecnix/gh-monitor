@@ -358,3 +358,48 @@ func TestRenderCarriesTheReconnectedNotice(t *testing.T) {
 	assert.Equal(t, backend.ConnectionRestored, n.Connection)
 	assert.Equal(t, backend.ConnectionClosed, n.ConnectionCause, "the restored notice keeps the cause, so the gap can say how it ended")
 }
+
+func TestRenderDegradedJSON(t *testing.T) {
+	render := func(ev Event) string {
+		t.Helper()
+		u := backend.Update{
+			Target: backend.Target{Kind: backend.KindPR, Owner: "o", Repo: "r", Number: 7},
+			Event:  ev,
+			At:     time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC),
+		}
+		raw, err := json.Marshal(Render(u, prefs.DefaultPreferences(), time.Minute))
+		assert.NoError(t, err)
+		return string(raw)
+	}
+
+	failure := render(Event{
+		Type:             EventDegraded,
+		DegradedSurface:  "graphql",
+		DegradedMessage:  "timeout",
+		DegradedSurfaces: []string{"check outcomes", "head commit"},
+	})
+	assert.Contains(t, failure, `"degraded_surface":"graphql"`)
+	assert.Contains(t, failure, `"degraded_surfaces":["check outcomes","head commit"]`)
+	assert.NotContains(t, failure, `"degraded_from"`)
+
+	// Recovery and rate-limit notices arrive with their own message.
+	recovery := render(Event{
+		Type:         EventDegraded,
+		Notice:       "API recovered",
+		DegradedFrom: "2026-08-16T11:55:00Z",
+		DegradedTo:   "2026-08-16T12:00:00Z",
+	})
+	assert.Contains(t, recovery, `"degraded_from":"2026-08-16T11:55:00Z"`)
+	assert.Contains(t, recovery, `"degraded_to":"2026-08-16T12:00:00Z"`)
+	assert.NotContains(t, recovery, `"degraded_surfaces"`)
+
+	pause := render(Event{
+		Type:            EventDegraded,
+		Notice:          "polling paused",
+		DegradedSurface: "rate-limit-floor",
+		DegradedResetAt: "2026-08-16T12:15:00Z",
+	})
+	assert.Contains(t, pause, `"degraded_surface":"rate-limit-floor"`)
+	assert.Contains(t, pause, `"degraded_reset_at":"2026-08-16T12:15:00Z"`)
+	assert.NotContains(t, render(Event{Type: EventDegraded, Notice: "connection restored"}), `"degraded_`)
+}

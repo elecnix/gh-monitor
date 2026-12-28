@@ -172,6 +172,13 @@ type Notification struct {
 	// RunID and Conclusion are set for workflow-run events (run-* types).
 	RunID      int    `json:"run_id,omitempty"`
 	Conclusion string `json:"conclusion,omitempty"`
+	// Keep the affected surfaces and timing available independently of the
+	// message, which can be customized or supplied by the backend.
+	DegradedSurface  string   `json:"degraded_surface,omitempty"`
+	DegradedSurfaces []string `json:"degraded_surfaces,omitempty"`
+	DegradedFrom     string   `json:"degraded_from,omitempty"`
+	DegradedTo       string   `json:"degraded_to,omitempty"`
+	DegradedResetAt  string   `json:"degraded_reset_at,omitempty"`
 	// Connection, ConnectionCause and ConnectionSince carry the client's own
 	// stream state through the rendering unchanged (issue #246). Timestamp is
 	// when the update was produced; a consumer that keeps a target reading
