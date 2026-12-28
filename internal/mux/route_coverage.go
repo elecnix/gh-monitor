@@ -286,6 +286,12 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 		}
 		select {
 		case <-w.gate.outageC:
+			if cov.ReportsHealth(p.Name()) {
+				// The drop arrived before the sub-daemon's first health report.
+				// The map has followed the connection since, so it decides.
+				w.gate.release()
+				continue
+			}
 			w.send(w.gate.outage())
 		case <-w.gate.steadyC:
 			w.send(w.gate.recovery())

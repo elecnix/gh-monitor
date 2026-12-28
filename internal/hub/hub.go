@@ -837,7 +837,7 @@ func (h *Hub) SetBrokerHealth(healthy bool) {
 	case changed && !healthy:
 		h.wakePollers(func(*poller) bool { return true })
 	case reconnected:
-		h.wakePollers(func(p *poller) bool { return h.brokerCovers(p.identity.Owner, p.identity.Repo) })
+		h.wakePollers(func(p *poller) bool { return h.brokerCovers(p.key.owner, p.key.repo) })
 	}
 }
 

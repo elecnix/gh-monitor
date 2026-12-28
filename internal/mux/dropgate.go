@@ -148,6 +148,11 @@ func (g *dropGate) caughtUp() {
 	g.lastCatchUp = time.Now()
 }
 
+// release forgets a held drop without announcing it.
+func (g *dropGate) release() {
+	g.held, g.outageC = nil, nil
+}
+
 // outage returns the notice for a drop that reached the threshold, when
 // outageC fires.
 func (g *dropGate) outage() backend.Update {

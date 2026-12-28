@@ -41,8 +41,8 @@ func TestHub_BrokerFlappingTellsNobodyAndLosesNothing(t *testing.T) {
 	t.Cleanup(cancelSub)
 	_ = collect(ch, 100*time.Millisecond) // the first poll
 
-	h.SetBrokerHealth(true)
 	settled := fetches.Load()
+	h.SetBrokerHealth(true)
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, settled, fetches.Load(), "the first connect follows the first poll, so it reads nothing again")
 

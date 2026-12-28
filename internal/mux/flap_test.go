@@ -2,6 +2,7 @@ package mux
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -127,20 +128,26 @@ const (
 	testCatchUp = 60 * time.Millisecond
 )
 
+// flapSub is a sub-daemon that counts the watches it was given.
+type flapSub interface {
+	backend.Source
+	watches() int
+}
+
 // flapWatch starts a watch on a scripted sub-daemon and returns what the
 // watcher saw. feed is nil for a sub-daemon without the coverage capability.
-func flapWatch(t *testing.T, sub *scriptedSub, feed *muxtest.CoverageFeed) func() []backend.Update {
+func flapWatch(t *testing.T, sub flapSub, feed *muxtest.CoverageFeed) func() []backend.Update {
 	t.Helper()
 	return flapWatchOn(t, sub, feed, &scriptHub{})
 }
 
-func flapWatchOn(t *testing.T, sub *scriptedSub, feed *muxtest.CoverageFeed, hub backend.Source) func() []backend.Update {
+func flapWatchOn(t *testing.T, sub flapSub, feed *muxtest.CoverageFeed, hub backend.Source) func() []backend.Update {
 	t.Helper()
 	// A catch-up read ends the stream, and what the stream still held is the
 	// read's to report. scriptHub knows nothing of the scripted events, so the
 	// tests on it leave catch-up reads out, and headHub tests those.
 	every := time.Hour
-	if _, ok := hub.(*headHub); ok {
+	if _, ok := hub.(*scriptHub); !ok {
 		every = testCatchUp
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -273,7 +280,10 @@ func TestSubdaemonGraphQLFailurePassesAtOnce(t *testing.T) {
 	sub := &scriptedSub{}
 	seen := flapWatch(t, sub, nil)
 	sub.send(backend.Event{Type: backend.EventDegraded, DegradedSurface: "graphql", DegradedMessage: "boom"})
-	eventually(t, "the failure is relayed", func() bool { return len(notices(seen())) == 1 })
+	sub.send(comment())
+	eventually(t, "the comment arrives", func() bool { return countType(seen(), backend.EventNewGeneralComments) == 1 })
+	// The stream is ordered, so a failure that was held would come after it.
+	wantNotices(t, seen, 1, "the failure comes before the comment that followed it")
 }
 
 // TestCoverageOutageIsAnnouncedOnceAcrossMoves: a sub-daemon that reports its
@@ -324,6 +334,93 @@ func TestCrashLoopingSubdaemonIsOneNotice(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	wantNotices(t, seen, 1, "a crash loop")
+}
+
+// TestDropSeenBeforeTheHealthReportIsNoOutage: a sub-daemon's first drop can
+// arrive on the watch before its first health entry arrives on the coverage
+// stream. From then on the coverage map decides, so a drop it saw heal must
+// not be announced as an outage.
+func TestDropSeenBeforeTheHealthReportIsNoOutage(t *testing.T) {
+	sub := &scriptedSub{}
+	feed := muxtest.NewCoverageFeed()
+	seen := flapWatch(t, sub, feed)
+	sub.send(brokerDrop())
+	sub.send(comment())
+	eventually(t, "the drop was read", func() bool { return countType(seen(), backend.EventNewGeneralComments) == 1 })
+	feed.Send(remote.CoverageEntry{Degraded: true})
+	feed.Send(remote.CoverageEntry{Degraded: false})
+	time.Sleep(2 * testOutage)
+	wantNotices(t, seen, 0, "a drop that healed")
+}
+
+// resumingSub is a sub-daemon that diffs its first observation against the
+// watch's baseline, as WatchOptions.Baseline requires, and then stays open.
+type resumingSub struct {
+	scriptedSub
+	state *headHub
+}
+
+func (s *resumingSub) Watch(ctx context.Context, t backend.Target, opts backend.WatchOptions) (<-chan backend.Update, error) {
+	first, err := s.state.Watch(ctx, t, opts)
+	if err != nil {
+		return nil, err
+	}
+	rest, err := s.scriptedSub.Watch(ctx, t, opts)
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan backend.Update)
+	go func() {
+		defer close(out)
+		for _, ch := range []<-chan backend.Update{first, rest} {
+			for u := range ch {
+				select {
+				case out <- u:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+// failingHub answers the backlog read and fails every later one.
+type failingHub struct {
+	headHub
+}
+
+func (h *failingHub) Watch(ctx context.Context, t backend.Target, opts backend.WatchOptions) (<-chan backend.Update, error) {
+	if h.count() > 0 {
+		return nil, errors.New("the read failed")
+	}
+	return h.headHub.Watch(ctx, t, opts)
+}
+
+// TestFailedCatchUpReadLosesNothing: when the read after a drop fails, the
+// sub-daemon still gets the baseline from before the drop, so it reports what
+// happened during it.
+func TestFailedCatchUpReadLosesNothing(t *testing.T) {
+	for _, coverage := range []bool{false, true} {
+		t.Run(fmt.Sprintf("coverage=%v", coverage), func(t *testing.T) {
+			sub := &resumingSub{state: &headHub{head: "a"}}
+			hub := &failingHub{headHub{head: "a"}}
+			var feed *muxtest.CoverageFeed
+			if coverage {
+				feed = muxtest.NewCoverageFeed()
+			}
+			seen := flapWatchOn(t, sub, feed, hub)
+			sub.send(brokerDrop())
+			sub.state.push("b")
+			sub.send(brokerBack())
+			eventually(t, "the push arrives", func() bool { return countType(seen(), backend.EventNewCommit) == 1 })
+			time.Sleep(2 * testOutage)
+			if n := countType(seen(), backend.EventNewCommit); n != 1 {
+				t.Fatalf("the push must arrive once; got %d", n)
+			}
+			wantNotices(t, seen, 1, "the failed read")
+		})
+	}
 }
 
 // TestPushDuringASilentDropArrivesOnce: a sub-daemon hears nothing while its
