@@ -40,6 +40,9 @@ type CoverageMap struct {
 	changed  chan struct{}         // closed and replaced on every change
 	timers   map[string]*time.Timer
 	epochs   map[string]uint64 // daemon name -> full sets received, see Epoch
+	reports  map[string]bool   // daemon names that have reported their own health
+	heals    map[string]uint64 // daemon name -> times it stopped reporting degraded
+	healedAt map[string]time.Time
 }
 
 type coverEntry struct {
@@ -59,6 +62,9 @@ func NewCoverageMap(ttl, grace time.Duration) *CoverageMap {
 		changed:  make(chan struct{}),
 		timers:   map[string]*time.Timer{},
 		epochs:   map[string]uint64{},
+		reports:  map[string]bool{},
+		heals:    map[string]uint64{},
+		healedAt: map[string]time.Time{},
 	}
 }
 
@@ -125,6 +131,7 @@ func (m *CoverageMap) Apply(daemon string, e remote.CoverageEntry) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e.Repo == "" {
+		m.reports[daemon] = true
 		m.setDegradedLocked(daemon, e.Degraded)
 		m.bumpLocked()
 		return
@@ -152,6 +159,10 @@ func (m *CoverageMap) Apply(daemon string, e remote.CoverageEntry) {
 
 func (m *CoverageMap) setDegradedLocked(daemon string, degraded bool) {
 	if !degraded {
+		if _, was := m.degraded[daemon]; was {
+			m.heals[daemon]++
+			m.healedAt[daemon] = m.now()
+		}
 		delete(m.degraded, daemon)
 		if t := m.timers[daemon]; t != nil {
 			t.Stop()
@@ -190,6 +201,46 @@ func (m *CoverageMap) Covered(owner, repo string) (daemon string, lastEvent time
 		last = e.Evidence
 	}
 	return e.Daemon, last, true
+}
+
+// Outage reports the daemon that would cover owner/repo had it not been
+// degraded for the grace period, and since when.
+func (m *CoverageMap) Outage(owner, repo string) (daemon string, since time.Time, down bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e, ok := m.repos[repoKey(owner, repo)]
+	if !ok {
+		return "", time.Time{}, false
+	}
+	since, bad := m.degraded[e.Daemon]
+	return e.Daemon, since, bad && m.now().Sub(since) >= m.grace
+}
+
+// ReportsHealth reports whether daemon has ever said on its coverage stream
+// whether it receives events. The map is then the authority on its drops.
+func (m *CoverageMap) ReportsHealth(daemon string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reports[daemon]
+}
+
+// Heals counts how often daemon stopped being degraded. A watch compares two
+// readings to learn that a drop healed in between.
+func (m *CoverageMap) Heals(daemon string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.heals[daemon]
+}
+
+// HealthyFor is how long daemon has gone without being degraded, zero while
+// it is.
+func (m *CoverageMap) HealthyFor(daemon string) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, bad := m.degraded[daemon]; bad {
+		return 0
+	}
+	return m.now().Sub(m.healedAt[daemon])
 }
 
 // Snapshot returns the covered repositories, sorted, for logs and tests.

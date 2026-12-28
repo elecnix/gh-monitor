@@ -27,8 +27,8 @@ var transportT0 = time.Date(2026, 11, 10, 17, 4, 57, 0, time.UTC)
 
 // TestTransportObserver_LogsEveryTransitionAndNoticesEpisodes: every
 // transition is one log record, and only the outage and the recovery
-// become notices. A degraded transition is already a notice through the
-// hub's health path, so it must not become a second one here.
+// become notices. A degraded transition is a drop that may heal in a moment,
+// so it is a record and no notice (issue #268).
 func TestTransportObserver_LogsEveryTransitionAndNoticesEpisodes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "transport.jsonl")
 	w, err := transportlog.Open(path, transportlog.DefaultMaxBytes)
@@ -42,14 +42,19 @@ func TestTransportObserver_LogsEveryTransitionAndNoticesEpisodes(t *testing.T) {
 	since := transportT0
 	observe(broker.Transition{Kind: broker.TransitionDegraded, At: since, Host: "relay.example.com", Attempt: 1, Since: since,
 		Err: errors.New("connection lost: websocket: close 1006 (abnormal closure): unexpected EOF"), RetryIn: 2 * time.Second})
-	observe(broker.Transition{Kind: broker.TransitionOutage, At: since.Add(2 * time.Minute), Host: "relay.example.com", Attempt: 7, Since: since})
-	observe(broker.Transition{Kind: broker.TransitionRecovered, At: since.Add(5 * time.Minute), Host: "relay.example.com", Attempt: 9, Since: since})
+	observe(broker.Transition{Kind: broker.TransitionOutage, At: since.Add(2 * time.Minute), Host: "relay.example.com", Attempt: 7, Since: since,
+		Err: errors.New("connect: dial wss://relay.example.com/mqtt?X-Amz-Signature=deadbeef: connection refused")})
+	observe(broker.Transition{Kind: broker.TransitionRecovered, At: since.Add(10 * time.Minute), Host: "relay.example.com", Attempt: 9, Since: since,
+		HealthyAt: since.Add(5 * time.Minute)})
 
 	require.Len(t, b.notices, 2, "the degraded transition is not a notice here; the outage and the recovery are")
 	assert.Contains(t, b.notices[0], "⚠️ broker transport down for 2m0s after 7 failed reconnect attempts")
 	assert.Contains(t, b.notices[0], "since 2026-11-10T17:04:57Z")
 	assert.Contains(t, b.notices[0], "falling back to polling")
-	assert.Contains(t, b.notices[1], "✅ broker transport recovered after 5m0s down (9 attempts")
+	assert.Contains(t, b.notices[0], "connection refused", "the first notice of an outage says what broke")
+	assert.NotContains(t, b.notices[0], "deadbeef", "a presigned URL is a credential")
+	assert.Contains(t, b.notices[1], "✅ broker transport recovered: connected since 2026-11-10T17:09:57Z")
+	assert.Contains(t, b.notices[1], "began 2026-11-10T17:04:57Z (9 failed attempts)")
 	assert.Contains(t, b.notices[1], "observed by polling only")
 
 	f, err := os.Open(path)

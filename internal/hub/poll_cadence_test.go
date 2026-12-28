@@ -75,7 +75,7 @@ func TestPoller_PausesTimerFetchWhileBrokerHealthy(t *testing.T) {
 
 	h.SetBrokerIdleCap(30 * time.Minute)
 	h.SetBrokerCoverage(coverAll{})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -88,14 +88,12 @@ func TestPoller_PausesTimerFetchWhileBrokerHealthy(t *testing.T) {
 	assert.LessOrEqual(t, atomic.LoadInt64(&fetches)-whileHealthy, int64(1),
 		"while the broker is healthy and pausing is enabled, the timer must not fetch")
 
-	// Kill the transport: polling resumes immediately, loudly.
-	h.SetBrokerHealth(false, "connection lost: EOF")
-	got := collect(ch, 100*time.Millisecond)
-	require.Contains(t, got, string(monitor.EventDegraded),
-		"the degrade notice must reach the subscriber")
+	// Kill the transport: polling resumes immediately.
+	h.SetBrokerHealth(false)
+	_ = collect(ch, 100*time.Millisecond)
 
 	resumed := atomic.LoadInt64(&fetches)
-	h.SetBrokerHealth(true, "") // re-arm, then prove fetching resumes under a healthy mark again only via pause logic
+	h.SetBrokerHealth(true) // re-arm, then prove fetching resumes under a healthy mark again only via pause logic
 	assert.Greater(t, resumed, whileHealthy,
 		"degrading the broker must wake an immediate fetch — insurance polling resumes now, not at a stale tick")
 }
@@ -112,7 +110,7 @@ func TestPoller_NextDelayWhilePausedIsTheRecheckTick(t *testing.T) {
 
 	h.SetBrokerIdleCap(6 * time.Hour)
 	h.SetBrokerCoverage(coverAll{})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -219,7 +217,7 @@ func TestPoller_PauseIsScopedToCoveredRepositories(t *testing.T) {
 
 	h.SetBrokerIdleCap(30 * time.Minute)
 	h.SetBrokerCoverage(coverOnly{"prizmal-ai/switch": true})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -252,7 +250,7 @@ func TestPoller_PauseRequiresACoverageOracle(t *testing.T) {
 		WithPauseWhenBrokerHealthy(true), WithIdleCeiling(20*time.Millisecond))
 	t.Cleanup(h.Stop)
 
-	h.SetBrokerHealth(true, "") // healthy, but no coverage was ever installed
+	h.SetBrokerHealth(true) // healthy, but no coverage was ever installed
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -280,7 +278,7 @@ func TestPoller_ExtendedIdleCapIsScopedToCoveredRepositories(t *testing.T) {
 
 	h.SetBrokerIdleCap(2 * time.Hour)
 	h.SetBrokerCoverage(coverOnly{"prizmal-ai/switch": true})
-	h.SetBrokerHealth(true, "")
+	h.SetBrokerHealth(true)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

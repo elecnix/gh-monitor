@@ -232,8 +232,15 @@ type Watcher struct {
 	failures int
 	// outageOpen is set once the episode's outage transition was raised.
 	outageOpen bool
-	// stopOutage disarms the episode's outage timer.
-	stopOutage func()
+	// healthyAt is when the current session connected, zero while there is
+	// none.
+	healthyAt time.Time
+	// lastErr is the error that ended the last session or attempt.
+	lastErr error
+	// stopTimer disarms the episode's one pending timer: the outage threshold
+	// while the transport is down, or the wait for a session to hold after an
+	// outage.
+	stopTimer func()
 }
 
 // NewWatcher creates a Watcher wired to the real connections: MQTT over
@@ -317,7 +324,7 @@ func (w *Watcher) Run(ctx context.Context) error {
 		onConnect := func() {
 			connectedAt = w.clock()
 			w.setState(StateHealthy, nil)
-			w.connected(connectedAt, host)
+			w.connected(connectedAt, stableAfter, host)
 		}
 
 		err := w.connect(ctx, w.cfg, onConnect, func(evt Event) {
@@ -371,15 +378,21 @@ func (w *Watcher) emitLocked(t Transition) {
 // failed records a session that ended or an attempt that failed. The first
 // failure after a healthy session opens an episode and arms the outage
 // timer; later failures of the same episode count attempts and leave the
-// timer alone, so the threshold is measured from the first failure.
+// timer alone, so the threshold is measured from the first failure. A failure
+// after an announced outage continues that episode and arms nothing.
 func (w *Watcher) failed(err error, retryIn, outageAfter time.Duration, host string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	now := w.clock()
 	w.failures++
+	w.lastErr = err
+	if !w.healthyAt.IsZero() {
+		w.stopTimerLocked() // the session did not hold
+		w.healthyAt = time.Time{}
+	}
 	if w.downSince.IsZero() {
 		w.downSince = now
-		w.stopOutage = w.timer(outageAfter, w.outage)
+		w.stopTimer = w.timer(outageAfter, func() { w.outage(now) })
 	}
 	w.emitLocked(Transition{
 		Kind:    TransitionDegraded,
@@ -393,11 +406,12 @@ func (w *Watcher) failed(err error, retryIn, outageAfter time.Duration, host str
 }
 
 // outage is the outage timer's callback. It raises the episode's one outage
-// transition, unless the episode closed before the timer fired.
-func (w *Watcher) outage() {
+// transition, unless the episode that began at since closed before the timer
+// fired.
+func (w *Watcher) outage(since time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.downSince.IsZero() || w.outageOpen {
+	if !w.downSince.Equal(since) || w.outageOpen {
 		return
 	}
 	w.outageOpen = true
@@ -406,28 +420,45 @@ func (w *Watcher) outage() {
 		At:      w.clock(),
 		Host:    w.cfg.Host(),
 		Attempt: w.failures,
+		Err:     w.lastErr,
 		Since:   w.downSince,
 	})
 }
 
-// connected records a session that subscribed. It closes the episode, if
-// one was open, and raises the recovered transition when that episode had
-// raised an outage.
-func (w *Watcher) connected(at time.Time, host string) {
+// connected records a session that subscribed. It closes an episode that
+// raised no outage. After an outage it only arms the wait for the session to
+// hold, because a connection that is about to drop again has not recovered.
+func (w *Watcher) connected(at time.Time, stableAfter time.Duration, host string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	since, failures, wasOutage := w.downSince, w.failures, w.outageOpen
-	w.disarmLocked()
-	w.emitLocked(Transition{Kind: TransitionHealthy, At: at, Host: host})
-	if wasOutage {
-		w.emitLocked(Transition{
-			Kind:    TransitionRecovered,
-			At:      at,
-			Host:    host,
-			Attempt: failures,
-			Since:   since,
-		})
+	if w.outageOpen {
+		w.stopTimerLocked()
+		w.stopTimer = w.timer(stableAfter, func() { w.recovered(at) })
+	} else {
+		w.disarmLocked()
 	}
+	w.healthyAt = at
+	w.emitLocked(Transition{Kind: TransitionHealthy, At: at, Host: host})
+}
+
+// recovered closes an announced episode, when the session that connected at
+// healthyAt has held.
+func (w *Watcher) recovered(healthyAt time.Time) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.outageOpen || !w.healthyAt.Equal(healthyAt) {
+		return
+	}
+	since, failures := w.downSince, w.failures
+	w.disarmLocked()
+	w.emitLocked(Transition{
+		Kind:      TransitionRecovered,
+		At:        w.clock(),
+		Host:      w.cfg.Host(),
+		Attempt:   failures,
+		Since:     since,
+		HealthyAt: healthyAt,
+	})
 }
 
 // disarm closes the episode and stops its timer. Run calls it on exit so a
@@ -439,13 +470,17 @@ func (w *Watcher) disarm() {
 }
 
 func (w *Watcher) disarmLocked() {
-	if w.stopOutage != nil {
-		w.stopOutage()
-		w.stopOutage = nil
-	}
+	w.stopTimerLocked()
 	w.downSince = time.Time{}
 	w.failures = 0
 	w.outageOpen = false
+}
+
+func (w *Watcher) stopTimerLocked() {
+	if w.stopTimer != nil {
+		w.stopTimer()
+		w.stopTimer = nil
+	}
 }
 
 // ---------------------------------------------------------------------------

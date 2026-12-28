@@ -2,7 +2,6 @@ package mux
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -24,7 +23,7 @@ import (
 // reported twice.
 func (s RoutingSource) coverageWatch(ctx context.Context, t backend.Target, opts backend.WatchOptions) <-chan backend.Update {
 	out := make(chan backend.Update, 16)
-	w := &coverWatch{s: s, ctx: ctx, t: t, opts: opts, out: out, baseline: opts.Baseline}
+	w := &coverWatch{s: s, ctx: ctx, t: t, opts: opts, out: out, baseline: opts.Baseline, gate: s.newDropGate()}
 	go func() {
 		defer close(out)
 		w.run()
@@ -48,6 +47,13 @@ type coverWatch struct {
 	// new full set (servedEpoch is the epoch it ended the watch under).
 	forceHub    bool
 	servedEpoch uint64
+
+	// gate holds the sub-daemon's own connection notices. heals is the number
+	// of recoveries of the sub-daemon's health already read past, and lastDeath
+	// is when the sub-daemon last gave the watch up.
+	gate      *dropGate
+	heals     uint64
+	lastDeath time.Time
 }
 
 // outcome of one serving phase.
@@ -77,12 +83,8 @@ func (w *coverWatch) deliver(u backend.Update, mode string) bool {
 			u.Event.PollMode = mode
 		}
 	}
-	if u.Status != nil {
-		if b, err := json.Marshal(u.Status); err == nil {
-			w.baseline = string(b)
-		}
-	} else if len(u.RawStatus) > 0 {
-		w.baseline = string(u.RawStatus)
+	if b := baselineOf(u); b != "" {
+		w.baseline = b
 	}
 	w.midBatch = u.More
 	if !w.send(u) {
@@ -92,6 +94,7 @@ func (w *coverWatch) deliver(u backend.Update, mode string) bool {
 }
 
 func (w *coverWatch) run() {
+	wasOnSub := false
 	for w.ctx.Err() == nil {
 		changed := w.s.Reg.cov.Changed()
 		p, last, onSub := w.route()
@@ -101,8 +104,12 @@ func (w *coverWatch) run() {
 			w.servedEpoch = w.s.Reg.cov.Epoch(p.Name())
 			res = w.serveSubdaemon(p, last, changed)
 		} else {
+			if wasOnSub {
+				w.tellOutage()
+			}
 			res = w.serveHub(changed)
 		}
+		wasOnSub = onSub
 		switch res {
 		case phaseEnded:
 			return
@@ -110,6 +117,36 @@ func (w *coverWatch) run() {
 			w.forceHub = true
 		}
 	}
+}
+
+// tellOutage announces that the watch left its sub-daemon because the
+// sub-daemon has been cut off from its events for the grace period. It says so
+// once per episode: the gate stays told until the sub-daemon has held.
+func (w *coverWatch) tellOutage() {
+	name, since, down := w.s.Reg.cov.Outage(w.t.Owner, w.t.Repo)
+	if !down || w.gate.told || w.s.prefersHub(w.t) {
+		return
+	}
+	w.gate.told = true
+	w.notice(fmt.Sprintf(
+		"⚠️ sub-daemon %s has received no events since %s; the hub polls %s every %ds until it recovers, so a change arrives at the next poll, not as it happens",
+		name, since.UTC().Format(time.RFC3339), w.t, int(w.s.HubInterval.Seconds())))
+}
+
+// died records that the sub-daemon p gave the watch up. The watcher hears the
+// first one. A sub-daemon that keeps taking the watch back and dropping it is
+// one episode until it has held for the gate's steady time, so later ones go
+// to the daemon's log alone.
+func (w *coverWatch) died(p *remote.Provider, reason, msg string) phase {
+	w.noteFailover(p.Name(), reason)
+	repeat := !w.lastDeath.IsZero() && time.Since(w.lastDeath) < w.gate.steadyAfter
+	w.lastDeath = time.Now()
+	if repeat {
+		_, _ = fmt.Fprintf(w.s.Reg.out, "gh-monitor daemon: %s\n", msg)
+	} else {
+		w.notice(msg)
+	}
+	return phaseDied
 }
 
 // prefChanged is the preference's change signal, or a channel that never
@@ -196,6 +233,10 @@ func (w *coverWatch) serveHub(changed <-chan struct{}) phase {
 
 func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed <-chan struct{}) phase {
 	mode := fmt.Sprintf("webhook via %s, %s", p.Name(), w.safetyText())
+	cov := w.s.Reg.cov
+	// The read below covers every drop that has healed by now.
+	w.heals = cov.Heals(p.Name())
+	w.gate.caughtUp()
 
 	// One fetch: the backlog on the first move, a catch-up against the
 	// delivered baseline afterwards.
@@ -211,26 +252,18 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 		// sub-daemon has no baseline to serve from and nothing would retry
 		// the read, so the watch would go dark. Stay on the hub, which polls
 		// until the read recovers.
-		w.noteFailover(p.Name(), "the backlog fetch produced no observation")
-		w.notice(fmt.Sprintf("⚠️ could not read the backlog of %s; polling it through the hub instead", w.t))
-		return phaseDied
+		return w.died(p, "the backlog fetch produced no observation",
+			fmt.Sprintf("⚠️ could not read the backlog of %s; polling it through the hub instead", w.t))
 	}
 
 	sctx, cancel := context.WithCancel(w.ctx)
 	defer cancel()
 	rest := w.opts
 	rest.Baseline = w.baseline
-	stream, err := p.Watch(sctx, w.t, rest)
+	stream, err := openSubdaemon(sctx, w.t, rest, p, w.reported)
 	if err != nil {
-		w.noteFailover(p.Name(), fmt.Sprintf("the sub-daemon could not serve the watch: %v", err))
-		w.notice(fmt.Sprintf("⚠️ sub-daemon %s could not serve %s (%v); polling it through the hub instead", p.Name(), w.t, err))
-		return phaseDied
-	}
-	// Everything the sub-daemon delivers is marked with its name, so a log
-	// says which serving path produced each update (issue #122).
-	stream = stampSource(sctx, stream, p.Name())
-	if w.reported {
-		stream = skipFirstPoll(sctx, stream)
+		return w.died(p, fmt.Sprintf("the sub-daemon could not serve the watch: %v", err),
+			fmt.Sprintf("⚠️ sub-daemon %s could not serve %s (%v); polling it through the hub instead", p.Name(), w.t, err))
 	}
 
 	lastSafety := time.Now()
@@ -239,18 +272,53 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 		timer.Stop()
 	}
 	defer timer.Stop()
+	// steadyC fires when a sub-daemon that lost this watch to an announced
+	// outage may have held long enough to call it recovered.
+	var steadyC <-chan time.Time
+	if w.gate.told && cov.ReportsHealth(p.Name()) {
+		steadyC = time.After(w.gate.steadyAfter)
+	}
 	pending := false // a change arrived mid-batch
 	for {
+		catchUpC := w.gate.catchUpC
+		if w.midBatch {
+			catchUpC = nil
+		}
 		select {
+		case <-w.gate.outageC:
+			if cov.ReportsHealth(p.Name()) {
+				// The drop arrived before the sub-daemon's first health report.
+				// The map has followed the connection since, so it decides.
+				w.gate.release()
+				continue
+			}
+			w.send(w.gate.outage())
+		case <-w.gate.steadyC:
+			w.send(w.gate.recovery())
+		case <-steadyC:
+			steadyC = nil
+			if wait := w.gate.steadyAfter - cov.HealthyFor(p.Name()); wait > 0 {
+				steadyC = time.After(wait)
+				continue
+			}
+			w.gate.told = false
+			w.notice(fmt.Sprintf("✅ sub-daemon %s receives events again and has held for %s; it serves %s", p.Name(), w.gate.steadyAfter, w.t))
+		case <-catchUpC:
+			// Serve the watch again from a fresh read: the sub-daemon then
+			// starts from the snapshot the read delivered, and neither of them
+			// repeats the other.
+			return phaseMoved
 		case u, ok := <-stream:
 			if !ok {
 				if w.ctx.Err() != nil {
 					return phaseEnded
 				}
 				w.midBatch = false
-				w.noteFailover(p.Name(), "the sub-daemon stopped serving the watch before it was done")
-				w.notice(fmt.Sprintf("⚠️ sub-daemon %s stopped serving %s; polling it through the hub instead", p.Name(), w.t))
-				return phaseDied
+				return w.died(p, "the sub-daemon stopped serving the watch before it was done",
+					fmt.Sprintf("⚠️ sub-daemon %s stopped serving %s; polling it through the hub instead", p.Name(), w.t))
+			}
+			if !w.gate.admit(u, cov.ReportsHealth(p.Name())) {
+				continue
 			}
 			if !w.deliver(u, mode) {
 				return phaseEnded
@@ -262,7 +330,11 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 				}
 			}
 		case <-changed:
-			changed = w.s.Reg.cov.Changed()
+			changed = cov.Changed()
+			if n := cov.Heals(p.Name()); n != w.heals {
+				w.heals = n
+				w.gate.catchUp()
+			}
 			if w.midBatch {
 				pending = true
 			} else if !w.stillHere(true) {
@@ -275,7 +347,7 @@ func (w *coverWatch) serveSubdaemon(p *remote.Provider, last time.Time, changed 
 				return phaseMoved
 			}
 		case <-timer.C:
-			_, lastEvent, ok := w.s.Reg.cov.Covered(w.t.Owner, w.t.Repo)
+			_, lastEvent, ok := cov.Covered(w.t.Owner, w.t.Repo)
 			if !ok {
 				continue // a coverage change is on its way
 			}

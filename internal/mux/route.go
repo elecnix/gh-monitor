@@ -67,6 +67,12 @@ type RoutingSource struct {
 	// it. A log that shows only delivered updates cannot say which watches
 	// gave that saving up, or how often.
 	OnFailover FailoverObserver
+	// OutageAfter, SteadyAfter and CatchUpEvery tune what a watch hears when
+	// its sub-daemon's connection drops; see dropGate. Zero means
+	// DefaultDegradedGrace, DefaultSteadyAfter and DefaultCatchUpEvery.
+	OutageAfter  time.Duration
+	SteadyAfter  time.Duration
+	CatchUpEvery time.Duration
 }
 
 // Preference answers whether the hub should serve a watch a sub-daemon could
@@ -201,7 +207,7 @@ func (s RoutingSource) handOff(ctx context.Context, t backend.Target, opts backe
 			return
 		}
 
-		ch, err := p.Watch(ctx, t, rest)
+		ch, err := s.watchThroughDrops(ctx, t, rest, p, reported)
 		if err != nil {
 			s.noteFailover(t, p.Name(), fmt.Sprintf("the sub-daemon could not serve the watch: %v", err))
 			fb, err := s.fallback(ctx, t, rest, fmt.Sprintf(
@@ -211,14 +217,123 @@ func (s RoutingSource) handOff(ctx context.Context, t backend.Target, opts backe
 			}
 			return
 		}
-		if reported {
-			ch = skipFirstPoll(ctx, ch)
-		}
-		// Everything the sub-daemon delivers is marked with its name, so a
-		// log says which serving path produced each update (issue #122).
-		forward(s.failover(ctx, t, rest, p.Name(), stampSource(ctx, ch, p.Name())))
+		forward(s.failover(ctx, t, rest, p.Name(), ch))
 	}()
 	return out
+}
+
+// openSubdaemon starts a watch on the sub-daemon p. Everything it delivers is
+// marked with the sub-daemon's name, so a log says which serving path produced
+// each update (issue #122). reported drops the stream's first poll, for a
+// watch that already had one.
+func openSubdaemon(ctx context.Context, t backend.Target, opts backend.WatchOptions, p *remote.Provider, reported bool) (<-chan backend.Update, error) {
+	ch, err := p.Watch(ctx, t, opts)
+	if err != nil {
+		return nil, err
+	}
+	ch = stampSource(ctx, ch, p.Name())
+	if reported {
+		ch = skipFirstPoll(ctx, ch)
+	}
+	return ch, nil
+}
+
+// watchThroughDrops serves a kind-routed watch from the sub-daemon p and puts
+// its connection notices through a dropGate. After a drop it reads the target
+// once through the fallback and opens the watch again from that snapshot, so
+// what happened during the drop arrives once. The channel closes when the
+// sub-daemon ends the watch.
+func (s RoutingSource) watchThroughDrops(ctx context.Context, t backend.Target, opts backend.WatchOptions, p *remote.Provider, reported bool) (<-chan backend.Update, error) {
+	sctx, cancel := context.WithCancel(ctx)
+	stream, err := openSubdaemon(sctx, t, opts, p, reported)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	out := make(chan backend.Update, 16)
+	go func() {
+		defer close(out)
+		defer func() { cancel() }()
+		gate := s.newDropGate()
+		gate.caughtUp() // the backlog was read a moment ago
+		midBatch := false
+		// deliver forwards u and keeps its status as the next baseline. It
+		// reports false when the watch is over.
+		deliver := func(u backend.Update) bool {
+			if b := baselineOf(u); b != "" {
+				opts.Baseline = b
+			}
+			midBatch = u.More
+			select {
+			case out <- u:
+				return !u.Terminal
+			case <-ctx.Done():
+				return false
+			}
+		}
+		for {
+			catchUpC := gate.catchUpC
+			if midBatch {
+				catchUpC = nil
+			}
+			select {
+			case u, ok := <-stream:
+				if !ok {
+					return
+				}
+				if gate.admit(u, false) && !deliver(u) {
+					return
+				}
+			case <-gate.outageC:
+				deliver(gate.outage())
+			case <-gate.steadyC:
+				deliver(gate.recovery())
+			case <-catchUpC:
+				gate.caughtUp()
+				if opts.Baseline == "" {
+					// Nothing to compare a read with, so it would replay the
+					// target's whole state as news.
+					continue
+				}
+				cancel()
+				once := opts
+				once.Once = true
+				once.Timeout = 0
+				ch, err := s.Fallback.Watch(ctx, t, once)
+				if err != nil {
+					deliver(noticeUpdate(t, fmt.Sprintf(
+						"⚠️ could not read %s after sub-daemon %s reconnected (%v); a change made during the drop may be missing", t, p.Name(), err)))
+				} else {
+					for u := range ch {
+						if !deliver(u) {
+							return
+						}
+					}
+				}
+				midBatch = false
+				sctx, cancel = context.WithCancel(ctx)
+				stream, err = openSubdaemon(sctx, t, opts, p, true)
+				if err != nil {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
+
+// baselineOf returns the status u carries as a baseline for a later read, or
+// "" when it carries none.
+func baselineOf(u backend.Update) string {
+	if u.Status != nil {
+		if b, err := json.Marshal(u.Status); err == nil {
+			return string(b)
+		}
+		return ""
+	}
+	return string(u.RawStatus)
 }
 
 // skipFirstPoll drops the sub-daemon's first-poll batch when the fallback
@@ -283,6 +398,10 @@ func (s RoutingSource) failover(ctx context.Context, t backend.Target, opts back
 		defer close(out)
 		forward := func(src <-chan backend.Update) (terminal bool) {
 			for u := range src {
+				if b := baselineOf(u); b != "" {
+					// The fallback takes over from what was delivered.
+					opts.Baseline = b
+				}
 				select {
 				case out <- u:
 				case <-ctx.Done():

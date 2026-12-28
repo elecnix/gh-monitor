@@ -96,6 +96,12 @@ Practical consequences when debugging or extending the daemon:
   place a reconnect loop's attempts, delays and errors can be read after the
   fact. Error messages go through `broker.Redact` before they are written or
   sent to a client, because a connect error can quote the presigned URL.
+- A lost connection is a record, never a notice ([#268](https://github.com/elecnix/gh-monitor/issues/268)).
+  A watcher hears of an outage after two minutes and of its end once the
+  connection has held for five. That holds for the daemon's own transport
+  (`broker.Watcher`) and for a sub-daemon's (`mux.dropGate`). Both pay for the
+  silence with a read when the connection is back. Never remove that read:
+  without it a change made during a silent drop is lost.
 
 ## Supervision and the daemon handoff
 

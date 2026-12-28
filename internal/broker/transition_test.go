@@ -169,8 +169,8 @@ func TestWatcher_TransitionsRecordEveryAttempt(t *testing.T) {
 
 // TestWatcher_OutageNoticeOncePerEpisode: a transport down past the
 // threshold raises exactly one outage transition however many retries
-// follow, and the connection coming back raises exactly one recovered
-// transition. A stale timer firing after the recovery raises nothing.
+// follow, and a connection that comes back and holds raises exactly one
+// recovered transition. A stale timer firing after the recovery raises nothing.
 func TestWatcher_OutageNoticeOncePerEpisode(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 11, 10, 17, 4, 57, 0, time.UTC)}
 	timer := &fakeTimer{}
@@ -230,7 +230,9 @@ func TestWatcher_OutageNoticeOncePerEpisode(t *testing.T) {
 	mu.Lock()
 	failing = false
 	mu.Unlock()
-	waitFor(t, func() bool { return log.count(TransitionRecovered) >= 1 }, "recovered")
+	waitFor(t, func() bool { return log.count(TransitionHealthy) >= 1 }, "reconnected")
+	assert.Zero(t, log.count(TransitionRecovered), "a fresh connection has not held yet")
+	timer.fire()
 	assert.Equal(t, 1, log.count(TransitionRecovered))
 	assert.Equal(t, 1, log.count(TransitionHealthy))
 
@@ -251,8 +253,8 @@ func TestWatcher_OutageNoticeOncePerEpisode(t *testing.T) {
 }
 
 // TestWatcher_QuickLossRaisesNoOutage: a session that drops once and
-// reconnects on the next attempt is the normal case the existing degraded
-// notice already covers. It must raise neither an outage nor a recovery.
+// reconnects on the next attempt is the normal case. It must raise neither an
+// outage nor a recovery.
 func TestWatcher_QuickLossRaisesNoOutage(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 11, 10, 17, 4, 57, 0, time.UTC)}
 	timer := &fakeTimer{}

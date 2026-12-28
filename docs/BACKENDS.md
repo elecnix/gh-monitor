@@ -285,6 +285,15 @@ whole: `{"degraded":true}` says your event source is down, and the daemon
 takes your repositories back once that lasts two minutes. Send
 `{"degraded":false}` when it recovers.
 
+Losing the connection your events arrive on is not a degraded read, and most
+such drops heal in a second. Report each one as an `EventDegraded` update with
+`DegradedSurface: "broker"`, and its end as a notice that contains `✅` and
+`broker`, or report both as the health entries above. When `gh monitor` runs
+you as a sub-daemon it holds the drop for two minutes, reads the target once
+when you are back, and tells the watcher only about an outage that lasts. A
+sub-daemon that never reports its return is announced once, after the two
+minutes. Any other surface is relayed at once.
+
 Report a repository once you receive any event for it, or once your source
 declares it registered, such as with a retained broker message. A server
 without the capability keeps routing by kind.

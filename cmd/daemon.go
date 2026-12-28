@@ -128,9 +128,9 @@ broker: matching events wake the affected PR's fetch immediately instead of
 waiting for the next tick, so a quiet PR polls far less often. An endpoint whose
 path is /hosts speaks JSON frames with a bearer token from
 $GH_MONITOR_BROKER_TOKEN; every other path speaks MQTT. It is purely
-additive — a lost broker connection reports itself loudly and falls back to
-normal interval polling within one cycle, never silence. See the README's
-"Broker transport" section.`,
+additive — a lost broker connection falls back to normal interval polling
+within one cycle, and an outage that lasts is announced to every watch. See
+the README's "Broker transport" section.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -652,9 +652,10 @@ type hubSource struct{ hub *hub.Hub }
 // Wiring is deliberately thin: a wake only ever triggers an existing
 // RefreshPR/RefreshRepo fetch through the hub, never derives PR state
 // itself, and every connection-state transition flows straight into
-// h.SetBrokerHealth so a lost connection is loud and falls back to normal
-// interval polling within one poll cycle — never silence, per the "absence
-// is not success" guidance in the broker's own operator documentation.
+// h.SetBrokerHealth so a lost connection falls back to normal interval polling
+// within one poll cycle. An outage that lasts is announced to every watch (see
+// transportObserver), per the "absence is not success" guidance in the broker's
+// own operator documentation.
 //
 // A wake also records coverage for the repository it names. That record, not
 // the connection's health, is what lets the hub reduce or suspend a target's
@@ -687,11 +688,11 @@ func startBrokerTransport(ctx context.Context, cmd *cobra.Command, h *hub.Hub) {
 	w.OnState = func(state broker.State, err error) {
 		detail := ""
 		if err != nil {
-			// The detail reaches every watching client. A connect error can
-			// quote the presigned URL, which is a credential.
+			// A connect error can quote the presigned URL, which is a
+			// credential.
 			detail = broker.Redact(err.Error())
 		}
-		h.SetBrokerHealth(state == broker.StateHealthy, detail)
+		h.SetBrokerHealth(state == broker.StateHealthy)
 		switch state {
 		case broker.StateHealthy:
 			// Say which wire is answering, and by the name that wire uses for
