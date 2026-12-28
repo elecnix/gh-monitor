@@ -187,8 +187,9 @@ func TestPoller_RESTModeAnnouncesEachSwitch(t *testing.T) {
 	require.NoError(t, h.RefreshPR(id))
 	got := collectUpdates(ch, 300*time.Millisecond)
 	assert.True(t, hasType(got, monitor.EventNewCommit), "a new head read over REST is reported")
-	_, ok := noticeContaining(got, "reading PR state over REST")
+	entered, ok := noticeContaining(got, "reading PR state over REST")
 	require.True(t, ok)
+	assert.Equal(t, "graphql", entered.Event.DegradedSurface)
 	assert.False(t, hasType(got, monitor.EventNewGeneralComments))
 
 	require.NoError(t, h.RefreshPR(id))
@@ -203,8 +204,9 @@ func TestPoller_RESTModeAnnouncesEachSwitch(t *testing.T) {
 	})
 	require.NoError(t, h.RefreshPR(id))
 	got = collectUpdates(ch, 300*time.Millisecond)
-	_, ok = noticeContaining(got, "reading PR state over GraphQL again")
+	left, ok := noticeContaining(got, "reading PR state over GraphQL again")
 	require.True(t, ok, "switching back must say so")
+	assert.Equal(t, entered.Event.DegradedSurface, left.Event.DegradedSurface)
 	assert.False(t, hasType(got, monitor.EventNewGeneralComments), "comments known before REST mode are not new")
 }
 

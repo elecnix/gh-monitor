@@ -2014,8 +2014,9 @@ func (p *poller) holdForFloor(floor monitor.FloorState) bool {
 		p.broadcast(floorPauseNotice(p.label(), budget, why))
 	case !why.Low && wasPaused:
 		p.broadcast(monitor.Event{
-			Type:   monitor.EventDegraded,
-			Notice: fmt.Sprintf("✅ polling resumed on %s after the budget reset. This read catches up on the paused window", p.label()),
+			Type:            monitor.EventDegraded,
+			DegradedSurface: "rate-limit-floor",
+			Notice:          fmt.Sprintf("✅ polling resumed on %s after the budget reset. This read catches up on the paused window", p.label()),
 		})
 	}
 	return why.Low
@@ -2148,7 +2149,7 @@ func (p *poller) leaveRESTMode(tier monitor.QueryTier) {
 		return
 	}
 	p.setTier(tier)
-	ev := monitor.Event{Type: monitor.EventDegraded}
+	ev := monitor.Event{Type: monitor.EventDegraded, DegradedSurface: "graphql"}
 	msg := fmt.Sprintf("✅ reading PR state over GraphQL again on %s", p.label())
 	if !from.IsZero() {
 		ev.DegradedFrom = from.UTC().Format(time.RFC3339)
