@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -189,7 +190,7 @@ func TestPoller_RESTModeAnnouncesEachSwitch(t *testing.T) {
 	assert.True(t, hasType(got, monitor.EventNewCommit), "a new head read over REST is reported")
 	entered, ok := noticeContaining(got, "reading PR state over REST")
 	require.True(t, ok)
-	assert.Equal(t, "graphql", entered.Event.DegradedSurface)
+	assert.Equal(t, "rest-mode", entered.Event.DegradedSurface)
 	assert.False(t, hasType(got, monitor.EventNewGeneralComments))
 
 	require.NoError(t, h.RefreshPR(id))
@@ -208,6 +209,38 @@ func TestPoller_RESTModeAnnouncesEachSwitch(t *testing.T) {
 	require.True(t, ok, "switching back must say so")
 	assert.Equal(t, entered.Event.DegradedSurface, left.Event.DegradedSurface)
 	assert.False(t, hasType(got, monitor.EventNewGeneralComments), "comments known before REST mode are not new")
+}
+
+// TestPoller_RESTModeIsNotTheGraphQLFailureBeforeIt: GraphQL fails, then runs
+// out of budget. The first REST read ends the failure with a recovery notice
+// while REST mode goes on, so the two need different surfaces. With one
+// surface, a consumer that pairs notices by it takes that recovery for the end
+// of REST mode.
+func TestPoller_RESTModeIsNotTheGraphQLFailureBeforeIt(t *testing.T) {
+	h, ch := watchWithRESTFallback(t, func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return commentedPR(), nil
+	}, func(context.Context, resolver.Identity, any) (any, error) {
+		return prFixture(nil), nil
+	})
+	collectUpdates(ch, 300*time.Millisecond)
+	id := monitor.IdentityOf(testHubTarget())
+
+	swapFetcher(h, func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return nil, errors.New("HTTP 502")
+	})
+	require.NoError(t, h.RefreshPR(id))
+	waitDegraded(t, ch, "the failure must broadcast")
+
+	swapFetcher(h, func(context.Context, resolver.Identity, monitor.QueryTier) (any, error) {
+		return nil, graphqlRateLimited()
+	})
+	require.NoError(t, h.RefreshPR(id))
+	got := collectUpdates(ch, 300*time.Millisecond)
+	entered, ok := noticeContaining(got, "reading PR state over REST")
+	require.True(t, ok)
+	recovered, ok := noticeContaining(got, "API recovered (graphql)")
+	require.True(t, ok, "the first REST read ends the failure")
+	assert.NotEqual(t, recovered.Event.DegradedSurface, entered.Event.DegradedSurface)
 }
 
 // TestPoller_SkipsGraphQLWhileHeadersSayExhausted: when the rate-limit headers
